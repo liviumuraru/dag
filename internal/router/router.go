@@ -29,6 +29,7 @@ type Router struct {
 	DataDir      string
 	DefaultTTL   time.Duration
 	TierGraceSec int64
+	ShadowRates  model.TierShadowRates
 }
 
 func New(eng *engine.Engine) *Router {
@@ -41,7 +42,12 @@ func New(eng *engine.Engine) *Router {
 		DataDir:      eng.DataDir,
 		DefaultTTL:   60 * time.Second,
 		TierGraceSec: 5,
+		ShadowRates:  model.DefaultTierShadowRates(),
 	}
+}
+
+func (r *Router) shadowCostForTier(tier model.Tier) float64 {
+	return r.ShadowRates.RateForTier(tier)
 }
 
 // ClaimRequest is sent by CLI, SDK, or MCP workers to claim a node lease.
@@ -823,10 +829,23 @@ func (r *Router) Submit(ctx context.Context, req SubmitRequest) (*SubmitResponse
 		BlobStore:    r.BlobStore,
 	})
 
-	// Calculate cost if self-reported or derivable from worker cost rates
+	// Calculate actual cost (if self-reported or derivable from worker API rates)
+	// and equivalent shadow cost (for subscription-based workers reporting cost_usd=0).
 	costUSD := req.CostUSD
 	if costUSD == 0 && worker != nil && (req.InputTokens > 0 || req.OutputTokens > 0) {
 		costUSD = (float64(req.InputTokens)/1_000_000.0)*worker.CostInMTok + (float64(req.OutputTokens)/1_000_000.0)*worker.CostOutMTok
+	}
+	shadowTier := node.EffectiveMinTier
+	if worker != nil && worker.Tier.Valid() {
+		shadowTier = worker.Tier
+	}
+	shadowUSD := costUSD
+	if shadowUSD == 0 {
+		shadowUSD = r.shadowCostForTier(shadowTier)
+	}
+	elapsedSec := now - lease.ClaimedAt
+	if elapsedSec < 1 {
+		elapsedSec = 1
 	}
 
 	// Step 5: Atomically re-verify fencing token, persist artifacts, update node & graph state
@@ -896,7 +915,15 @@ func (r *Router) Submit(ctx context.Context, req SubmitRequest) (*SubmitResponse
 			n.LastExecutorModel = worker.Model
 		}
 		n.SpentUSD += costUSD
+		n.ShadowSpentUSD += shadowUSD
+		n.ComputeSec += elapsedSec
+		n.InputTokens += req.InputTokens
+		n.OutputTokens += req.OutputTokens
 		g.SpentUSD += costUSD
+		g.ShadowSpentUSD += shadowUSD
+		g.ComputeSec += elapsedSec
+		g.InputTokens += req.InputTokens
+		g.OutputTokens += req.OutputTokens
 		g.UpdatedAt = now
 		if err := tx.UpdateGraph(ctx, *g); err != nil {
 			return err
@@ -1056,13 +1083,27 @@ func (r *Router) SubmitVerifyReport(ctx context.Context, req VerifyReportRequest
 		if err := tx.UpdateLease(ctx, *l); err != nil {
 			return err
 		}
-		if req.CostUSD > 0 {
-			n.SpentUSD += req.CostUSD
-			g.SpentUSD += req.CostUSD
-			g.UpdatedAt = now
-			if err := tx.UpdateGraph(ctx, *g); err != nil {
-				return err
-			}
+		vElapsed := now - l.ClaimedAt
+		if vElapsed < 1 {
+			vElapsed = 1
+		}
+		vTier := n.EffectiveMinTier
+		if vw, wErr := tx.GetWorker(ctx, l.WorkerID); wErr == nil && vw != nil && vw.Tier.Valid() {
+			vTier = vw.Tier
+		}
+		vShadow := req.CostUSD
+		if vShadow == 0 {
+			vShadow = r.shadowCostForTier(vTier)
+		}
+		n.SpentUSD += req.CostUSD
+		n.ShadowSpentUSD += vShadow
+		n.ComputeSec += vElapsed
+		g.SpentUSD += req.CostUSD
+		g.ShadowSpentUSD += vShadow
+		g.ComputeSec += vElapsed
+		g.UpdatedAt = now
+		if err := tx.UpdateGraph(ctx, *g); err != nil {
+			return err
 		}
 
 		escalated := false
