@@ -34,6 +34,9 @@ type ReadTx interface {
 	ListArtifacts(ctx context.Context, graphID string) ([]model.Artifact, error)
 	ListNodeArtifacts(ctx context.Context, graphID, nodeID string) ([]model.Artifact, error)
 
+	ListNodeOutputs(ctx context.Context, graphID, nodeID string) ([]model.NodeOutput, error)
+	ListGraphOutputs(ctx context.Context, graphID string) ([]model.NodeOutput, error)
+
 	GetWorker(ctx context.Context, workerID string) (*model.Worker, error)
 	ListWorkers(ctx context.Context) ([]model.Worker, error)
 
@@ -59,6 +62,7 @@ type Tx interface {
 	UpdateLease(ctx context.Context, l model.Lease) error
 
 	UpsertArtifact(ctx context.Context, a model.Artifact) error
+	UpsertNodeOutput(ctx context.Context, o model.NodeOutput) error
 
 	UpsertWorker(ctx context.Context, w model.Worker) error
 

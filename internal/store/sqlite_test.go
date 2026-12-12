@@ -263,3 +263,167 @@ VALUES ('legacy-g', 'legacy-n', 'code', 'DONE', '{"id":"legacy-n","kind":"code",
 		}
 	}
 }
+
+func TestSQLiteNodeOutputsCRUD(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "outputs.db")
+	st, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite failed: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	g := model.Graph{
+		GraphID:   "g-out",
+		Title:     "Outputs Test",
+		Version:   1,
+		CreatedAt: 1000,
+		UpdatedAt: 1000,
+	}
+	if err := st.WithTx(ctx, func(tx Tx) error {
+		if err := tx.CreateGraph(ctx, g); err != nil {
+			return err
+		}
+		// Insert attempt 1 executor, attempt 1 verifier, attempt 2 executor, and another node's output
+		outputs := []model.NodeOutput{
+			{
+				GraphID:    "g-out",
+				NodeID:     "n1",
+				Attempt:    1,
+				Role:       model.LeaseRoleExecutor,
+				WorkerID:   "w-exec-1",
+				ArtifactID: "sha256-a1-exec",
+				ByteSize:   120,
+				Summary:    "attempt 1 initial run",
+				CreatedAt:  1010,
+			},
+			{
+				GraphID:    "g-out",
+				NodeID:     "n1",
+				Attempt:    1,
+				Role:       model.LeaseRoleVerifier,
+				WorkerID:   "w-ver-1",
+				ArtifactID: "sha256-a1-ver",
+				ByteSize:   80,
+				Summary:    "verifier review",
+				CreatedAt:  1020,
+			},
+			{
+				GraphID:    "g-out",
+				NodeID:     "n1",
+				Attempt:    2,
+				Role:       model.LeaseRoleExecutor,
+				WorkerID:   "w-exec-2",
+				ArtifactID: "sha256-a2-exec",
+				ByteSize:   256,
+				Summary:    "attempt 2 final run",
+				CreatedAt:  1030,
+			},
+			{
+				GraphID:    "g-out",
+				NodeID:     "n2",
+				Attempt:    1,
+				Role:       model.LeaseRoleExecutor,
+				WorkerID:   "w-exec-2",
+				ArtifactID: "sha256-n2-a1",
+				ByteSize:   64,
+				Summary:    "n2 run",
+				CreatedAt:  1040,
+			},
+		}
+		for _, o := range outputs {
+			if err := tx.UpsertNodeOutput(ctx, o); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed node outputs failed: %v", err)
+	}
+
+	// Verify ListNodeOutputs ordering (attempt DESC, created_at DESC)
+	if err := st.WithRead(ctx, func(tx ReadTx) error {
+		n1Outs, err := tx.ListNodeOutputs(ctx, "g-out", "n1")
+		if err != nil {
+			return err
+		}
+		if len(n1Outs) != 3 {
+			t.Fatalf("expected 3 outputs for n1, got %d", len(n1Outs))
+		}
+		if n1Outs[0].Attempt != 2 || n1Outs[0].Role != model.LeaseRoleExecutor || n1Outs[0].ArtifactID != "sha256-a2-exec" {
+			t.Fatalf("unexpected first n1 output: %+v", n1Outs[0])
+		}
+		if n1Outs[1].Attempt != 1 || n1Outs[1].Role != model.LeaseRoleVerifier || n1Outs[1].ArtifactID != "sha256-a1-ver" {
+			t.Fatalf("unexpected second n1 output: %+v", n1Outs[1])
+		}
+		if n1Outs[2].Attempt != 1 || n1Outs[2].Role != model.LeaseRoleExecutor || n1Outs[2].ArtifactID != "sha256-a1-exec" {
+			t.Fatalf("unexpected third n1 output: %+v", n1Outs[2])
+		}
+		if n1Outs[0].OutputID == "" {
+			t.Fatalf("expected generated OutputID")
+		}
+
+		allOuts, err := tx.ListGraphOutputs(ctx, "g-out")
+		if err != nil {
+			return err
+		}
+		if len(allOuts) != 4 {
+			t.Fatalf("expected 4 total graph outputs, got %d", len(allOuts))
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("list node outputs failed: %v", err)
+	}
+
+	// Verify UpsertNodeOutput conflict update on (graph_id, node_id, attempt, role)
+	if err := st.WithTx(ctx, func(tx Tx) error {
+		return tx.UpsertNodeOutput(ctx, model.NodeOutput{
+			GraphID:    "g-out",
+			NodeID:     "n1",
+			Attempt:    2,
+			Role:       model.LeaseRoleExecutor,
+			WorkerID:   "w-exec-2",
+			ArtifactID: "sha256-a2-exec-updated",
+			ByteSize:   512,
+			Summary:    "attempt 2 updated transcript",
+			CreatedAt:  1050,
+		})
+	}); err != nil {
+		t.Fatalf("upsert update failed: %v", err)
+	}
+
+	var latest model.NodeOutput
+	if err := st.WithRead(ctx, func(tx ReadTx) error {
+		n1Outs, err := tx.ListNodeOutputs(ctx, "g-out", "n1")
+		if err != nil {
+			return err
+		}
+		if len(n1Outs) != 3 {
+			t.Fatalf("expected 3 outputs after upsert update, got %d", len(n1Outs))
+		}
+		latest = n1Outs[0]
+		if latest.ArtifactID != "sha256-a2-exec-updated" || latest.ByteSize != 512 || latest.Summary != "attempt 2 updated transcript" {
+			t.Fatalf("unexpected updated output: %+v", latest)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify upsert update failed: %v", err)
+	}
+
+	// Verify GraphSnapshot JSON roundtrip with Outputs
+	snap := model.GraphSnapshot{
+		Graph:   g,
+		Outputs: []model.NodeOutput{latest},
+	}
+	b, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal snapshot with outputs: %v", err)
+	}
+	var decoded model.GraphSnapshot
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatalf("unmarshal snapshot with outputs: %v", err)
+	}
+	if len(decoded.Outputs) != 1 || decoded.Outputs[0].ArtifactID != "sha256-a2-exec-updated" {
+		t.Fatalf("snapshot outputs roundtrip mismatch: %+v", decoded.Outputs)
+	}
+}

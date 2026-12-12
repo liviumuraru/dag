@@ -130,6 +130,21 @@ CREATE TABLE IF NOT EXISTS workers (
     max_conc       INTEGER NOT NULL DEFAULT 1,
     last_seen_at   INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS node_outputs (
+    output_id      TEXT PRIMARY KEY,
+    graph_id       TEXT NOT NULL,
+    node_id        TEXT NOT NULL,
+    attempt        INTEGER NOT NULL,
+    role           TEXT NOT NULL,
+    worker_id      TEXT NOT NULL DEFAULT '',
+    artifact_id    TEXT NOT NULL,
+    byte_size      INTEGER NOT NULL DEFAULT 0,
+    summary        TEXT NOT NULL DEFAULT '',
+    created_at     INTEGER NOT NULL,
+    UNIQUE(graph_id, node_id, attempt, role)
+);
+CREATE INDEX IF NOT EXISTS idx_node_outputs_graph_node ON node_outputs(graph_id, node_id, attempt DESC, created_at DESC);
 `
 
 // SQLiteStore implements Store using dual connection pools (1 writer + N readers) in WAL mode.
@@ -769,6 +784,75 @@ func scanArtifacts(rows *sql.Rows) ([]model.Artifact, error) {
 			return nil, err
 		}
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (t *sqliteTx) UpsertNodeOutput(ctx context.Context, o model.NodeOutput) error {
+	if o.OutputID == "" {
+		o.OutputID = uuid.NewString()
+	}
+	if o.Role == "" {
+		o.Role = model.LeaseRoleExecutor
+	}
+	_, err := t.q.ExecContext(ctx, `
+		INSERT INTO node_outputs (output_id, graph_id, node_id, attempt, role, worker_id, artifact_id, byte_size, summary, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(graph_id, node_id, attempt, role) DO UPDATE SET
+			worker_id=excluded.worker_id,
+			artifact_id=excluded.artifact_id,
+			byte_size=excluded.byte_size,
+			summary=excluded.summary,
+			created_at=excluded.created_at`,
+		o.OutputID, o.GraphID, o.NodeID, o.Attempt, string(o.Role), o.WorkerID, o.ArtifactID, o.ByteSize, o.Summary, o.CreatedAt,
+	)
+	return err
+}
+
+func (t *sqliteTx) ListNodeOutputs(ctx context.Context, graphID, nodeID string) ([]model.NodeOutput, error) {
+	rows, err := t.q.QueryContext(ctx, `
+		SELECT output_id, graph_id, node_id, attempt, role, worker_id, artifact_id, byte_size, summary, created_at
+		FROM node_outputs WHERE graph_id=? AND node_id=? ORDER BY attempt DESC, created_at DESC`, graphID, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodeOutputs(rows)
+}
+
+func (t *sqliteTx) ListGraphOutputs(ctx context.Context, graphID string) ([]model.NodeOutput, error) {
+	rows, err := t.q.QueryContext(ctx, `
+		SELECT output_id, graph_id, node_id, attempt, role, worker_id, artifact_id, byte_size, summary, created_at
+		FROM node_outputs WHERE graph_id=? ORDER BY attempt DESC, created_at DESC`, graphID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodeOutputs(rows)
+}
+
+func scanNodeOutput(s scanner) (model.NodeOutput, error) {
+	var o model.NodeOutput
+	var role string
+	err := s.Scan(
+		&o.OutputID, &o.GraphID, &o.NodeID, &o.Attempt, &role,
+		&o.WorkerID, &o.ArtifactID, &o.ByteSize, &o.Summary, &o.CreatedAt,
+	)
+	if err != nil {
+		return o, err
+	}
+	o.Role = model.LeaseRole(role)
+	return o, nil
+}
+
+func scanNodeOutputs(rows *sql.Rows) ([]model.NodeOutput, error) {
+	out := make([]model.NodeOutput, 0)
+	for rows.Next() {
+		o, err := scanNodeOutput(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
 	}
 	return out, rows.Err()
 }
