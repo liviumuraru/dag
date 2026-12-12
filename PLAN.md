@@ -41,8 +41,10 @@
 
 ## 2. Core Data Model, Contracts & Event Store
 
-### 2.1 Event-Sourced SQLite Schema (WAL Mode)
-Every state change appends an immutable event to `events` and updates materialized projections **inside the same SQLite transaction**—giving atomic optimistic concurrency control (`expected_version`), deterministic replay, and exact WebSocket delta streaming (`seq > last_seq`).
+### 2.1 Event-Sourced Store & SQLite Schema (WAL Mode)
+All persistence sits behind an `internal/store.Store` transactional interface using standard SQL, enabling a clean drop-in PostgreSQL backend (`--db postgres://...`) later without changing engine, router, UI, CLI, or skills.
+
+For the local-first MVP default, SQLite runs in WAL mode with **dual connection pools** on the same database file (`MaxOpenConns(1)` writer pool + `MaxOpenConns(N)` reader pool) and `PRAGMA journal_mode=WAL; busy_timeout=5000; synchronous=NORMAL; foreign_keys=ON;`. Every state change appends an immutable event to `events` and updates materialized projections **inside the same transaction**—giving atomic optimistic concurrency control (`expected_version`), deterministic replay, and exact WebSocket delta streaming (`seq > last_seq`).
 
 ```sql
 -- Append-only source of truth
@@ -389,6 +391,8 @@ dag fail --lease <id> --token <fencing_token> --reason blocked_by_spec --detail 
 * `WS /v1/graphs/{id}/stream?after_seq=<n>` — pushes full snapshot if `after_seq=0`, then ordered `Event` frames + live log chunks.
 
 ### 6.3 Agent Skills (`skills/`)
+Primary first-class targets are **Antigravity (`agy`)** and **Claude Code (`claude`)**, with ready-to-install skill packaging and usage docs for both (while remaining standard `SKILL.md` bundles compatible with Codex, Cursor, etc.):
+
 1. **`skills/dag-orchestrator/SKILL.md`**: Interface-first decomposition (create interface/schema nodes before fan-out), enforce disjoint `write_scope` globs on parallel `code` nodes, require ≥1 deterministic gate per node, watch `NEEDS_REPLAN` / `MergeConflictDetected`, and use `dag split` / `dag mutate` / `dag invalidate`.
 2. **`skills/dag-worker/SKILL.md`**: Strict loop (`dag claim` → fetch *only* declared input artifacts + `last_error_json` → work inside `workspace_dir` → heartbeat → pre-check → `dag submit`). Never modify out-of-scope files; call `dag fail --reason blocked_by_spec` immediately if the contract is contradictory.
 3. **`skills/dag-verifier/SKILL.md`**: Claim `role=verifier`, inspect artifacts/diffs strictly against `verification.semantic.rubric`, never edit code, emit structured pass/fail with exact file/line or field citations via `dag verify-report`.
@@ -400,7 +404,7 @@ Both SDKs wrap the REST+WS API with a `runWorker({ capabilities, tier, model, ha
 
 ## 7. Live Visualizer & Control Plane (Embedded UI)
 
-Built in `ui/` (Angular standalone components + Signals + TypeScript + `ngx-vflow` (or `@foblex/flow`) + `elkjs`) and embedded into `dag serve` via `//go:embed ui/dist/browser/*`:
+Built in `ui/` (Angular standalone components + Signals + TypeScript + `ngx-vflow` + Angular Material + Tailwind CSS + `elkjs`) and embedded into `dag serve` via `//go:embed ui/dist/browser/*`:
 * **Live DAG Canvas:** Synced over `WS /v1/graphs/{id}/stream?after_seq=<n>` (full snapshot + incremental event deltas). Shows state colors, bold **critical path**, active worker/model/tier pill, attempt count, elapsed timer, and amber/hatched `STALE` ripple highlighting.
 * **Inspector Drawer:** Inline YAML/form Contract Editor (saves via OCC `/mutate`), Artifact & Git Diff viewer, Deterministic Gate logs & Semantic Critic findings.
 * **Live Surgery Toolbar:** Pause/Resume (graph or node), Split Node modal, Add/Delete Edge, Force Invalidate (`STALE`), Escalate Tier, Approve/Reject Human Gate.
@@ -411,19 +415,19 @@ Built in `ui/` (Angular standalone components + Signals + TypeScript + `ngx-vflo
 ## 8. Repository Layout & Phased MVP Roadmap
 
 ```text
-dag/
+dag/                          # go.mod: github.com/liviumuraru/dag (binary: dag)
 ├── cmd/dag/                  # Cobra CLI (init, serve, mcp, plan, claim, mutate, ...)
 ├── internal/
 │   ├── model/                # Graph, Node, Edge, Contract, Event types + canonical hashing
-│   ├── store/                # SQLite WAL store, migrations, transactional event+projection writer
+│   ├── store/                # Store interface (Postgres-ready) + dual-pool SQLite WAL implementation
 │   ├── engine/               # State machine, Kahn cycle check, OCC mutator, STALE & early cutoff
 │   ├── gitws/                # Worktrees, git merge-tree multi-parent base, diff_scope gate
 │   ├── verify/               # Deterministic runner (cmd, json_schema, file_exists, diff_scope)
 │   ├── router/               # Worker registry, lease manager, critical-path scorer, escalator
 │   ├── server/               # HTTP REST + WS hub + //go:embed UI handler
 │   └── mcp/                  # Stdio MCP server forwarding to local daemon
-├── ui/                       # Angular (Signals + ngx-vflow + ELK) live visualizer
-├── skills/                   # dag-orchestrator, dag-worker, dag-verifier SKILL.md bundles
+├── ui/                       # Angular (Signals + ngx-vflow + Material + Tailwind + ELK) live visualizer
+├── skills/                   # dag-orchestrator, dag-worker, dag-verifier SKILL.md bundles (agy & claude)
 ├── sdk/{ts,py}/              # Thin TypeScript & Python worker/client libraries
 └── examples/                 # Parallel feature-swarm & generic research-pipeline DAGs
 ```
@@ -432,14 +436,16 @@ dag/
 
 | Phase | Scope | Verification Gate (Definition of Done) |
 | :--- | :--- | :--- |
-| **Phase 1: Kernel, Contracts & CLI** | `model`, `store` (SQLite WAL), `engine` (OCC mutations, cycle/schema check, `STALE` propagation + early cutoff), `verify`, artifact store, core CLI. | Go unit + property tests proving cycle rejection, OCC `409`, fencing-token rejection of stale submits, and early-cutoff skipping downstream re-runs when output hash is unchanged. |
-| **Phase 2: Git Isolation, Daemon, Routing & Skills** | `gitws` (worktrees, `git merge-tree` multi-parent base + zero-token merge fast-path, `diff_scope`), `router` (leases, heartbeats, critical-path + tier-fit scoring, 3-class escalation), `dag serve` REST+WS, and the 3 `SKILL.md` bundles. | E2E test with 2 parallel agents editing disjoint files in worktrees → zero-token merge node passes → forced conflict triggers agent merge fallback → `diff_scope` rejects out-of-scope edit → failed gate escalates `fast → standard`. |
-| **Phase 3: Live Visual Control Plane** | Embedded Angular (Signals + ngx-vflow + ELK) UI synced over WS with inspector drawer and live mutation controls. | Live run where editing a `DONE` upstream node in the browser ripples `STALE` downstream in real time, preempts a `RUNNING` node, and splits a stuck node mid-flight with zero daemon restart. |
+| **Phase 1: Kernel, Contracts & CLI** | `model`, `store` (`Store` interface + dual-pool SQLite WAL), `engine` (OCC mutations, cycle/schema check, `STALE` propagation + early cutoff), `verify`, artifact store, core CLI. | Go unit + property tests proving cycle rejection, OCC `409`, fencing-token rejection of stale submits, and early-cutoff skipping downstream re-runs when output hash is unchanged. |
+| **Phase 2: Git Isolation, Daemon, Routing & Skills** | `gitws` (worktrees, `git merge-tree` multi-parent base + zero-token merge fast-path, `diff_scope`), `router` (leases, heartbeats, critical-path + tier-fit scoring, 3-class escalation), `dag serve` REST+WS, and the 3 `SKILL.md` bundles (`agy` & `claude`). | E2E test with 2 parallel agents editing disjoint files in worktrees → zero-token merge node passes → forced conflict triggers agent merge fallback → `diff_scope` rejects out-of-scope edit → failed gate escalates `fast → standard`. |
+| **Phase 3: Live Visual Control Plane** | Embedded Angular (Signals + `ngx-vflow` + Material + Tailwind + ELK) UI synced over WS with inspector drawer and live mutation controls. | Live run where editing a `DONE` upstream node in the browser ripples `STALE` downstream in real time, preempts a `RUNNING` node, and splits a stuck node mid-flight with zero daemon restart. |
 | **Phase 4: Thin SDKs, MCP Bridge & Benchmark** | `sdk/ts`, `sdk/py` (with `AbortSignal` lease-revocation), `dag mcp`, and a reproducible swarm benchmark comparing cost, latency, and pass rate of a heterogeneous `dag` swarm vs an unstructured multi-agent run. | TS + Python workers running alongside a CLI coding agent in one shared graph; MCP client claims and completes a node; benchmark script outputs reproducible cost/latency/pass-rate table. |
 
 ---
 
-## 9. Open Decisions Before Phase 1
-1. **Binary / Project Name:** Stick with `dag` as the working CLI name, or choose a different project/binary name?
-2. **Target Repository Directory:** Where should the new repository live (e.g., `C:\Users\main\projects\dag`)?
-3. **Contract / Policy Tweaks:** Any adjustments needed to the contract schema, `git merge-tree` strategy (requires Git ≥ 2.38), or escalation rules before scaffolding Phase 1?
+## 9. Confirmed Decisions
+1. **Binary & Go Module:** Binary name `dag`, Go module path `github.com/liviumuraru/dag`.
+2. **Repository & Toolchain Root:** `E:\git\dag` (toolchain & caches installed under `E:\tools\`).
+3. **Persistence:** `internal/store.Store` interface with dual-pool SQLite WAL default (Postgres-ready via `--db postgres://...` later).
+4. **UI Stack:** Angular (standalone components + Signals) + `ngx-vflow` + Angular Material + Tailwind CSS + `elkjs`.
+5. **Primary Agent Targets:** Antigravity (`agy`) and Claude Code (`claude`), with `SKILL.md` packaging and installation docs for both.
