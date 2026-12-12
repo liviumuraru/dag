@@ -495,6 +495,21 @@ type Artifact struct {
 	CreatedAt    int64          `json:"created_at"`
 }
 
+// NodeOutput stores a content-addressed full agent output or execution transcript for a node attempt.
+// Strictly isolated for human/operator inspection and audit—never forwarded to downstream worker leases.
+type NodeOutput struct {
+	OutputID   string    `json:"output_id"`
+	GraphID    string    `json:"graph_id"`
+	NodeID     string    `json:"node_id"`
+	Attempt    int       `json:"attempt"`
+	Role       LeaseRole `json:"role"`
+	WorkerID   string    `json:"worker_id,omitempty"`
+	ArtifactID string    `json:"artifact_id"` // sha256 content hash in BlobStore
+	ByteSize   int64     `json:"byte_size"`
+	Summary    string    `json:"summary,omitempty"`
+	CreatedAt  int64     `json:"created_at"`
+}
+
 // GitTreeMeta returns strongly-typed git metadata if present on an artifact.
 func (a Artifact) GitCommitSHA() string {
 	if a.Meta == nil {
@@ -683,6 +698,7 @@ type GraphSnapshot struct {
 	Edges        []Edge              `json:"edges"`
 	ActiveLeases []Lease             `json:"active_leases"`
 	Artifacts    []Artifact          `json:"artifacts"`
+	Outputs      []NodeOutput        `json:"outputs,omitempty"`
 	Workers      []Worker            `json:"workers"`
 	LastSeq      int64               `json:"last_seq"`
 	CriticalPath []string            `json:"critical_path"`

@@ -92,6 +92,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/graphs/{id}/stream", s.handleWSStream)
 	s.mux.HandleFunc("GET /v1/graphs/{id}/nodes/{nodeId}/diff", s.handleNodeDiff)
 	s.mux.HandleFunc("POST /v1/graphs/{id}/nodes/{nodeId}/logs", s.handlePostLog)
+	s.mux.HandleFunc("GET /v1/graphs/{id}/nodes/{nodeId}/outputs", s.handleListNodeOutputs)
+	s.mux.HandleFunc("POST /v1/graphs/{id}/nodes/{nodeId}/outputs", s.handleAttachNodeOutput)
 	s.mux.HandleFunc("POST /v1/graphs/{id}/git-apply", s.handleGitApply)
 
 	// Workers & Config
@@ -602,7 +604,58 @@ func (s *Server) handlePostLog(w http.ResponseWriter, r *http.Request) {
 		chunk.Timestamp = time.Now().Unix()
 	}
 	s.Hub.BroadcastLog(chunk)
-	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true})
+	resp := map[string]any{"ok": true}
+	if saved, err := s.Engine.AppendNodeLogOutput(r.Context(), graphID, nodeID, chunk.LeaseID, chunk.Stream, chunk.Text, chunk.Timestamp); err == nil && saved != nil {
+		resp["output"] = saved
+	}
+	writeJSON(w, http.StatusAccepted, resp)
+}
+
+func (s *Server) handleListNodeOutputs(w http.ResponseWriter, r *http.Request) {
+	graphID := r.PathValue("id")
+	nodeID := r.PathValue("nodeId")
+	outputs, err := s.Engine.ListNodeOutputs(r.Context(), graphID, nodeID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"graph_id": graphID,
+		"node_id":  nodeID,
+		"outputs":  outputs,
+	})
+}
+
+func (s *Server) handleAttachNodeOutput(w http.ResponseWriter, r *http.Request) {
+	graphID := r.PathValue("id")
+	nodeID := r.PathValue("nodeId")
+	var body struct {
+		Attempt      int             `json:"attempt"`
+		Role         model.LeaseRole `json:"role"`
+		WorkerID     string          `json:"worker_id"`
+		Summary      string          `json:"summary"`
+		Text         string          `json:"text"`
+		AgentOutput  string          `json:"agent_output"`
+		ArtifactHash string          `json:"artifact_hash"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, model.NewValidationError("invalid node output json: %v", err))
+		return
+	}
+	content := body.Text
+	if content == "" {
+		content = body.AgentOutput
+	}
+	if content == "" && body.ArtifactHash == "" {
+		writeErr(w, model.NewValidationError("either text/agent_output or artifact_hash is required"))
+		return
+	}
+	saved, err := s.Engine.AttachNodeOutput(r.Context(), graphID, nodeID, body.Attempt, body.Role, body.WorkerID, body.Summary, []byte(content), body.ArtifactHash)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, saved)
 }
 
 func (s *Server) handleGitApply(w http.ResponseWriter, r *http.Request) {

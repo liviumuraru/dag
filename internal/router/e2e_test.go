@@ -550,3 +550,189 @@ func TestSubscriptionUtilizationAndShadowCost(t *testing.T) {
 		t.Fatalf("expected ShadowSpentUSD=%.4f, got %.4f", expectedShadow, u2.ShadowSpentUSD)
 	}
 }
+
+func TestAgentOutputAttachmentRetrievalAndDownstreamIsolation(t *testing.T) {
+	ctx := context.Background()
+	eng, rtr, _ := newTestRouter(t)
+
+	plan := model.PlanSpec{
+		Title: "Agent Output Isolation Test",
+		Nodes: []model.Contract{
+			{
+				ID:      "producer",
+				Kind:    model.NodeKindGeneric,
+				Goal:    "produce report with semantic review",
+				Outputs: []model.OutputSpec{{Name: "report", Type: model.ArtifactTypeText}},
+				Execution: model.ExecutionSpec{
+					MinTier: model.TierFast,
+				},
+				Verification: model.VerificationSpec{
+					Semantic: &model.SemanticGate{
+						Required:         true,
+						ForbidSameWorker: true,
+						MinTier:          model.TierStandard,
+						Rubric:           "Check report quality",
+					},
+				},
+			},
+			{
+				ID:   "consumer",
+				Kind: model.NodeKindGeneric,
+				Goal: "consume only declared upstream report artifact",
+				Inputs: []model.InputSpec{
+					{Name: "upstream_report", FromNode: "producer", Artifact: "report", Type: model.ArtifactTypeText},
+				},
+				Execution: model.ExecutionSpec{
+					MinTier: model.TierFast,
+				},
+			},
+		},
+	}
+
+	if _, err := eng.ApplyPlan(ctx, "g-out-iso", "", "orchestrator", plan); err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+
+	// 1. Executor claims producer, streams a log chunk, then submits with full agent output transcript
+	execClaim, err := rtr.Claim(ctx, router.ClaimRequest{
+		GraphID:  "g-out-iso",
+		WorkerID: "w-exec",
+		Model:    "gemini-4-hydrogen",
+		Tier:     model.TierFast,
+		NodeID:   "producer",
+	})
+	if err != nil {
+		t.Fatalf("claim producer: %v", err)
+	}
+
+	// Stream log persistence check
+	streamedOut, err := eng.AppendNodeLogOutput(ctx, "g-out-iso", "producer", execClaim.Lease.LeaseID, "stdout", "step 1: analyzing input", 1001)
+	if err != nil || streamedOut == nil {
+		t.Fatalf("AppendNodeLogOutput failed: %v", err)
+	}
+	streamedBytes, err := eng.BlobStore.GetBytes(streamedOut.ArtifactID)
+	if err != nil || !strings.Contains(string(streamedBytes), "[stdout] step 1: analyzing input") {
+		t.Fatalf("expected persisted streamed log, got %q (err=%v)", string(streamedBytes), err)
+	}
+
+	execTranscript := "SECRET_UPSTREAM_EXECUTOR_TRANSCRIPT\nline 2: reasoning details"
+	subResp, err := rtr.Submit(ctx, router.SubmitRequest{
+		LeaseID:      execClaim.Lease.LeaseID,
+		FencingToken: execClaim.Lease.FencingToken,
+		Artifacts: []router.SubmitArtifactSpec{
+			{Name: "report", Type: model.ArtifactTypeText, Text: "clean contract output"},
+		},
+		AgentOutput: execTranscript,
+	})
+	if err != nil {
+		t.Fatalf("submit producer: %v", err)
+	}
+	if subResp.State != model.StateVerifying {
+		t.Fatalf("expected producer state VERIFYING, got %s", subResp.State)
+	}
+
+	// 2. Verifier claims producer and submits verify report with verifier transcript
+	verClaim, err := rtr.Claim(ctx, router.ClaimRequest{
+		GraphID:  "g-out-iso",
+		Role:     model.LeaseRoleVerifier,
+		WorkerID: "w-verifier",
+		Model:    "gemini-4-neon",
+		Tier:     model.TierStandard,
+		NodeID:   "producer",
+	})
+	if err != nil {
+		t.Fatalf("claim verifier: %v", err)
+	}
+	verTranscript := "SECRET_UPSTREAM_VERIFIER_TRANSCRIPT\nchecked rubric: PASS"
+	verResp, err := rtr.SubmitVerifyReport(ctx, router.VerifyReportRequest{
+		LeaseID:      verClaim.Lease.LeaseID,
+		FencingToken: verClaim.Lease.FencingToken,
+		Report:       model.VerifyReport{Passed: true, Summary: "LGTM"},
+		AgentOutput:  verTranscript,
+	})
+	if err != nil {
+		t.Fatalf("submit verify-report: %v", err)
+	}
+	if verResp.State != model.StateDone {
+		t.Fatalf("expected producer state DONE after verify, got %s", verResp.State)
+	}
+
+	// 3. Verify both executor and verifier outputs are retrievable via ListNodeOutputs & GraphSnapshot.Outputs
+	outs, err := eng.ListNodeOutputs(ctx, "g-out-iso", "producer")
+	if err != nil {
+		t.Fatalf("ListNodeOutputs: %v", err)
+	}
+	if len(outs) != 2 {
+		t.Fatalf("expected 2 attached outputs (executor + verifier), got %d: %+v", len(outs), outs)
+	}
+	outHashes := make(map[string]bool)
+	var sawExec, sawVer bool
+	for _, o := range outs {
+		outHashes[o.ArtifactID] = true
+		raw, err := eng.BlobStore.GetBytes(o.ArtifactID)
+		if err != nil {
+			t.Fatalf("read output blob %s: %v", o.ArtifactID, err)
+		}
+		switch o.Role {
+		case model.LeaseRoleExecutor:
+			sawExec = true
+			if string(raw) != execTranscript || o.ByteSize != int64(len(execTranscript)) || o.WorkerID != "w-exec" {
+				t.Fatalf("executor output mismatch: rec=%+v content=%q", o, string(raw))
+			}
+		case model.LeaseRoleVerifier:
+			sawVer = true
+			if string(raw) != verTranscript || o.ByteSize != int64(len(verTranscript)) || o.WorkerID != "w-verifier" {
+				t.Fatalf("verifier output mismatch: rec=%+v content=%q", o, string(raw))
+			}
+		}
+	}
+	if !sawExec || !sawVer {
+		t.Fatalf("expected both executor and verifier outputs, sawExec=%v sawVer=%v", sawExec, sawVer)
+	}
+
+	snap, err := eng.GetSnapshot(ctx, "g-out-iso")
+	if err != nil {
+		t.Fatalf("GetSnapshot: %v", err)
+	}
+	if len(snap.Outputs) != 2 {
+		t.Fatalf("expected 2 outputs on GraphSnapshot.Outputs, got %d", len(snap.Outputs))
+	}
+
+	// 4. CRITICAL ISOLATION INVARIANT: Downstream consumer claims work and MUST NEVER receive upstream node_outputs!
+	consClaim, err := rtr.Claim(ctx, router.ClaimRequest{
+		GraphID:  "g-out-iso",
+		WorkerID: "w-consumer",
+		Model:    "gemini-4-hydrogen",
+		Tier:     model.TierFast,
+		NodeID:   "consumer",
+	})
+	if err != nil {
+		t.Fatalf("claim consumer: %v", err)
+	}
+	if len(consClaim.InputArtifacts) != 1 {
+		t.Fatalf("expected strictly 1 declared input artifact on consumer claim, got %d: %+v", len(consClaim.InputArtifacts), consClaim.InputArtifacts)
+	}
+	upArt, ok := consClaim.InputArtifacts["upstream_report"]
+	if !ok {
+		t.Fatalf("expected upstream_report in consumer InputArtifacts, got %+v", consClaim.InputArtifacts)
+	}
+	upRaw, err := eng.BlobStore.GetBytes(upArt.ArtifactID)
+	if err != nil || string(upRaw) != "clean contract output" {
+		t.Fatalf("unexpected upstream_report content: %q (err=%v)", string(upRaw), err)
+	}
+	for k, a := range consClaim.InputArtifacts {
+		if outHashes[a.ArtifactID] {
+			t.Fatalf("ISOLATION VIOLATION: consumer InputArtifacts[%q] leaked upstream node_output hash %s", k, a.ArtifactID)
+		}
+	}
+	for _, a := range consClaim.PreviousArtifacts {
+		if outHashes[a.ArtifactID] {
+			t.Fatalf("ISOLATION VIOLATION: consumer PreviousArtifacts leaked upstream node_output hash %s", a.ArtifactID)
+		}
+	}
+	for _, h := range consClaim.HintArtifacts {
+		if outHashes[h.ArtifactID] {
+			t.Fatalf("ISOLATION VIOLATION: consumer HintArtifacts leaked upstream node_output hash %s", h.ArtifactID)
+		}
+	}
+}

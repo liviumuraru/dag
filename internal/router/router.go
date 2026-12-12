@@ -95,14 +95,17 @@ type SubmitArtifactSpec struct {
 
 // SubmitRequest completes an executor lease.
 type SubmitRequest struct {
-	LeaseID        string               `json:"lease_id"`
-	FencingToken   int64                `json:"fencing_token"`
-	CommitWorktree bool                 `json:"commit_worktree,omitempty"`
-	CommitMessage  string               `json:"commit_message,omitempty"`
-	Artifacts      []SubmitArtifactSpec `json:"artifacts,omitempty"`
-	InputTokens    int64                `json:"input_tokens,omitempty"`
-	OutputTokens   int64                `json:"output_tokens,omitempty"`
-	CostUSD        float64              `json:"cost_usd,omitempty"`
+	LeaseID                 string               `json:"lease_id"`
+	FencingToken            int64                `json:"fencing_token"`
+	CommitWorktree          bool                 `json:"commit_worktree,omitempty"`
+	CommitMessage           string               `json:"commit_message,omitempty"`
+	Artifacts               []SubmitArtifactSpec `json:"artifacts,omitempty"`
+	InputTokens             int64                `json:"input_tokens,omitempty"`
+	OutputTokens            int64                `json:"output_tokens,omitempty"`
+	CostUSD                 float64              `json:"cost_usd,omitempty"`
+	AgentOutput             string               `json:"agent_output,omitempty"`
+	AgentOutputArtifactHash string               `json:"agent_output_artifact_hash,omitempty"`
+	AgentOutputSummary      string               `json:"agent_output_summary,omitempty"`
 }
 
 // SubmitResponse describes the outcome of deterministic verification and resulting node state.
@@ -119,10 +122,13 @@ type SubmitResponse struct {
 
 // VerifyReportRequest completes a verifier lease.
 type VerifyReportRequest struct {
-	LeaseID      string             `json:"lease_id"`
-	FencingToken int64              `json:"fencing_token"`
-	Report       model.VerifyReport `json:"report"`
-	CostUSD      float64            `json:"cost_usd,omitempty"`
+	LeaseID                 string             `json:"lease_id"`
+	FencingToken            int64              `json:"fencing_token"`
+	Report                  model.VerifyReport `json:"report"`
+	CostUSD                 float64            `json:"cost_usd,omitempty"`
+	AgentOutput             string             `json:"agent_output,omitempty"`
+	AgentOutputArtifactHash string             `json:"agent_output_artifact_hash,omitempty"`
+	AgentOutputSummary      string             `json:"agent_output_summary,omitempty"`
 }
 
 // FailRequest reports an explicit worker failure.
@@ -816,6 +822,13 @@ func (r *Router) Submit(ctx context.Context, req SubmitRequest) (*SubmitResponse
 		}
 	}
 
+	// Step 3b: Store optional full agent output / transcript in content-addressed BlobStore
+	// Strictly isolated in node_outputs for operator observability—never forwarded to downstream ClaimResponse.InputArtifacts.
+	agentOutHash, agentOutSize, agentOutSummary, hasAgentOut, err := r.resolveAgentOutputBlob(req.AgentOutput, req.AgentOutputArtifactHash, req.AgentOutputSummary)
+	if err != nil {
+		return nil, err
+	}
+
 	// Step 4: Execute deterministic verification gates outside DB write lock
 	workDir := lease.WorktreePath
 	if workDir == "" {
@@ -898,6 +911,35 @@ func (r *Router) Submit(ctx context.Context, req SubmitRequest) (*SubmitResponse
 				"artifact_id":   a.ArtifactID,
 				"artifact_type": a.ArtifactType,
 				"attempt":       a.Attempt,
+			})
+			if err != nil {
+				return err
+			}
+			emitted = append(emitted, ev)
+		}
+
+		if hasAgentOut {
+			outRec := model.NodeOutput{
+				GraphID:    g.GraphID,
+				NodeID:     n.NodeID,
+				Attempt:    n.Attempt,
+				Role:       model.LeaseRoleExecutor,
+				WorkerID:   l.WorkerID,
+				ArtifactID: agentOutHash,
+				ByteSize:   agentOutSize,
+				Summary:    agentOutSummary,
+				CreatedAt:  now,
+			}
+			if err := tx.UpsertNodeOutput(ctx, outRec); err != nil {
+				return err
+			}
+			ev, err := appendRouterEvent(ctx, tx, g.GraphID, g.Version, "NodeOutputAttached", l.WorkerID, map[string]any{
+				"node_id":     n.NodeID,
+				"attempt":     n.Attempt,
+				"role":        outRec.Role,
+				"worker_id":   l.WorkerID,
+				"artifact_id": outRec.ArtifactID,
+				"byte_size":   outRec.ByteSize,
 			})
 			if err != nil {
 				return err
@@ -1045,13 +1087,18 @@ func (r *Router) Submit(ctx context.Context, req SubmitRequest) (*SubmitResponse
 
 // SubmitVerifyReport completes a semantic verification lease.
 func (r *Router) SubmitVerifyReport(ctx context.Context, req VerifyReportRequest) (*SubmitResponse, error) {
+	agentOutHash, agentOutSize, agentOutSummary, hasAgentOut, err := r.resolveAgentOutputBlob(req.AgentOutput, req.AgentOutputArtifactHash, req.AgentOutputSummary)
+	if err != nil {
+		return nil, err
+	}
+
 	now := time.Now().Unix()
 	var resp SubmitResponse
 	var emitted []model.Event
 	var shouldReconcile bool
 	var graphID string
 
-	err := r.Store.WithTx(ctx, func(tx store.Tx) error {
+	err = r.Store.WithTx(ctx, func(tx store.Tx) error {
 		l, err := tx.GetLease(ctx, req.LeaseID)
 		if err != nil {
 			return err
@@ -1082,6 +1129,34 @@ func (r *Router) SubmitVerifyReport(ctx context.Context, req VerifyReportRequest
 		l.Status = model.LeaseStatusCompleted
 		if err := tx.UpdateLease(ctx, *l); err != nil {
 			return err
+		}
+		if hasAgentOut {
+			outRec := model.NodeOutput{
+				GraphID:    g.GraphID,
+				NodeID:     n.NodeID,
+				Attempt:    n.Attempt,
+				Role:       model.LeaseRoleVerifier,
+				WorkerID:   l.WorkerID,
+				ArtifactID: agentOutHash,
+				ByteSize:   agentOutSize,
+				Summary:    agentOutSummary,
+				CreatedAt:  now,
+			}
+			if err := tx.UpsertNodeOutput(ctx, outRec); err != nil {
+				return err
+			}
+			ev, err := appendRouterEvent(ctx, tx, g.GraphID, g.Version, "NodeOutputAttached", l.WorkerID, map[string]any{
+				"node_id":     n.NodeID,
+				"attempt":     n.Attempt,
+				"role":        outRec.Role,
+				"worker_id":   l.WorkerID,
+				"artifact_id": outRec.ArtifactID,
+				"byte_size":   outRec.ByteSize,
+			})
+			if err != nil {
+				return err
+			}
+			emitted = append(emitted, ev)
 		}
 		vElapsed := now - l.ClaimedAt
 		if vElapsed < 1 {
@@ -1506,4 +1581,31 @@ func hasIdleLowerTierWorker(workers []model.Worker, activeCount map[string]int, 
 		}
 	}
 	return false
+}
+
+func (r *Router) resolveAgentOutputBlob(text, artifactHash, summary string) (hash string, byteSize int64, resolvedSummary string, hasOutput bool, err error) {
+	if artifactHash == "" && text == "" {
+		return "", 0, "", false, nil
+	}
+	if artifactHash != "" {
+		raw, err := r.BlobStore.GetBytes(artifactHash)
+		if err != nil {
+			return "", 0, "", false, model.NewValidationError("invalid agent_output_artifact_hash %q: %v", artifactHash, err)
+		}
+		s := summary
+		if s == "" {
+			s = engine.SummarizeAgentOutput(string(raw))
+		}
+		return artifactHash, int64(len(raw)), s, true, nil
+	}
+	data := []byte(text)
+	h, _, sz, err := r.BlobStore.PutBytes(data)
+	if err != nil {
+		return "", 0, "", false, fmt.Errorf("store agent output blob: %w", err)
+	}
+	s := summary
+	if s == "" {
+		s = engine.SummarizeAgentOutput(text)
+	}
+	return h, sz, s, true, nil
 }

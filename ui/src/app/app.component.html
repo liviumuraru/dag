@@ -812,6 +812,132 @@
               }
             </div>
           </mat-tab>
+
+          <mat-tab [label]="nodeOutputs().length > 0 ? 'Agent Output (' + nodeOutputs().length + ')' : 'Agent Output'">
+            <div class="p-3 flex flex-col gap-2.5 h-full max-h-[calc(100vh-235px)] select-text">
+              <!-- Attempt selector & action controls -->
+              <div class="flex flex-wrap items-center gap-1.5">
+                @if (nodeOutputs().length > 0) {
+                  <select
+                    class="flex-1 min-w-[180px] bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px] font-mono text-slate-200"
+                    [ngModel]="selectedOutputId()"
+                    (ngModelChange)="selectNodeOutput($event)"
+                    matTooltip="Select attempt and role transcript"
+                  >
+                    @for (o of nodeOutputs(); track o.output_id) {
+                      <option [value]="o.output_id">
+                        a{{ o.attempt }} · {{ o.role }}@if(o.worker_id){ · {{ o.worker_id }}} ({{ formatBytes(o.byte_size) }})
+                      </option>
+                    }
+                  </select>
+                } @else {
+                  <div class="flex-1 text-[11px] font-mono text-slate-400">
+                    @if (effectiveAgentOutputText()) {
+                      Live stream buffer
+                    } @else {
+                      No saved agent output
+                    }
+                  </div>
+                }
+                <button
+                  class="px-2 py-1 rounded text-[11px] font-mono bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
+                  matTooltip="Refresh attached outputs"
+                  (click)="refreshSelectedNodeOutputs()"
+                >
+                  ↻
+                </button>
+                <button
+                  class="px-2 py-1 rounded text-[11px] font-mono bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 disabled:opacity-40"
+                  [disabled]="!effectiveAgentOutputText()"
+                  (click)="copyAgentOutput()"
+                >
+                  {{ agentOutputCopied() ? 'Copied!' : 'Copy' }}
+                </button>
+                <button
+                  class="px-2 py-1 rounded text-[11px] font-mono bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 disabled:opacity-40"
+                  [disabled]="!effectiveAgentOutputText()"
+                  matTooltip="Download full output log"
+                  (click)="downloadAgentOutput()"
+                >
+                  Download
+                </button>
+              </div>
+
+              <!-- Metadata & Isolation Banner -->
+              @if (selectedNodeOutput(); as out) {
+                <div class="p-2 rounded bg-slate-950/90 border border-slate-800 space-y-1 text-[10px] font-mono">
+                  <div class="flex flex-wrap items-center justify-between gap-1 text-slate-400">
+                    <div class="flex items-center gap-1.5">
+                      <span
+                        class="px-1.5 py-0.5 rounded uppercase"
+                        [ngClass]="out.role === 'verifier' ? 'bg-violet-500/20 text-violet-300' : 'bg-cyan-500/20 text-cyan-300'"
+                      >
+                        {{ out.role }}
+                      </span>
+                      <span class="text-slate-300">attempt #{{ out.attempt }}</span>
+                      <span>· {{ formatBytes(out.byte_size) }}</span>
+                      <span>· {{ out.artifact_id.slice(0, 12) }}</span>
+                    </div>
+                    <span
+                      class="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/30"
+                      matTooltip="Agent transcripts are stored strictly for operator audit and are never forwarded to downstream worker leases"
+                    >
+                      isolated audit
+                    </span>
+                  </div>
+                  @if (out.summary) {
+                    <div class="text-slate-300 truncate" [title]="out.summary">{{ out.summary }}</div>
+                  }
+                </div>
+              }
+
+              <!-- Search / Filter bar -->
+              <div class="flex items-center gap-1.5">
+                <input
+                  class="flex-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-200 placeholder:text-slate-500"
+                  placeholder="Filter output lines..."
+                  [ngModel]="agentOutputSearch()"
+                  (ngModelChange)="agentOutputSearch.set($event)"
+                />
+                @if (agentOutputSearch()) {
+                  <span class="text-[10px] font-mono text-cyan-300 shrink-0">
+                    {{ filteredAgentOutputLines().length }} / {{ agentOutputTotalLines() }}
+                  </span>
+                  <button
+                    class="px-1.5 py-1 rounded text-[11px] font-mono bg-slate-800 hover:bg-slate-700 text-slate-300"
+                    (click)="agentOutputSearch.set('')"
+                  >
+                    ✕
+                  </button>
+                }
+              </div>
+
+              <!-- Scrollable Monospace Output Viewer -->
+              <div class="flex-1 min-h-0 overflow-auto rounded bg-slate-950 border border-slate-800 p-2 font-mono text-[11px] leading-relaxed">
+                @if (agentOutputLoading()) {
+                  <div class="text-slate-400 py-4 text-center">Loading agent output...</div>
+                } @else if (!effectiveAgentOutputText()) {
+                  <div class="text-slate-500 space-y-1.5 py-3">
+                    <div>No full agent output attached to this node yet.</div>
+                    <div class="text-[10px] text-slate-600">
+                      Attach via <span class="text-slate-400">dag submit --agent-output &lt;file&gt;</span>,
+                      <span class="text-slate-400">dag verify-report --agent-output &lt;file&gt;</span>,
+                      or stream to <span class="text-slate-400">POST /v1/graphs/&#123;id&#125;/nodes/&#123;nodeId&#125;/logs</span>.
+                    </div>
+                  </div>
+                } @else if (filteredAgentOutputLines().length === 0) {
+                  <div class="text-slate-500 py-4 text-center">No lines match "{{ agentOutputSearch() }}".</div>
+                } @else {
+                  @for (row of filteredAgentOutputLines(); track row.num) {
+                    <div class="flex gap-2 hover:bg-slate-900/70 px-1 rounded">
+                      <span class="text-slate-600 select-none text-right shrink-0 w-8">{{ row.num }}</span>
+                      <span class="text-slate-200 whitespace-pre-wrap break-words flex-1">{{ row.text }}</span>
+                    </div>
+                  }
+                }
+              </div>
+            </div>
+          </mat-tab>
         </mat-tab-group>
       </aside>
     }

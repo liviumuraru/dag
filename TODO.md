@@ -14,7 +14,7 @@
 
 ## Up Next (Active Queue)
 
-- [ ] **Save and attach a node's full agent output / transcript to the node**
+- [x] **Save and attach a node's full agent output / transcript to the node**
   - Capture the worker/verifier agent's full output (stdout/stderr stream, final assistant response, and/or execution transcript) per attempt and store it as a content-addressed blob linked to `(graph_id, node_id, attempt, role)` (e.g., `node_outputs` table or dedicated `agent_output` artifact kind).
   - Support both streaming attachment during execution (`POST /v1/graphs/{id}/nodes/{nodeId}/logs` persisted to store/blob) and submit-time attachment (`dag submit --output-log <file>` / `--agent-output <file>` and `dag verify-report --agent-output <file>`).
   - Display the full attached agent output in a dedicated **Agent Output** tab in the UI Inspector Drawer (searchable, attempt switcher, copy/download) and via `dag inspect <node-id> --output`.
