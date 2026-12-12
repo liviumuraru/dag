@@ -1,8 +1,8 @@
-# `dag` — DAG Swarm Orchestrator
+# `dag` — Directed-Acyclic-Graph Swarm Orchestrator
 
-## What This Is
+## What?
 
-`dag` is a **local-first, runtime-agnostic coordination fabric for autonomous coding and research agent swarms**, packaged as a **single zero-CGO static Go binary** with an **embedded live Angular control plane**.
+`dag` is a **local-first, runtime-agnostic coordination fabric for autonomous coding and research agent swarms**, packaged as a **single static binary** with an **embedded live UI control plane**.
 
 Instead of letting multiple AI agents overwrite each other in a shared working directory or pass bloated chat transcripts back and forth, `dag` coordinates heterogeneous agents (Antigravity `agy`, Claude Code `claude`, Codex, MCP clients, or custom scripts) around four core mechanisms:
 
