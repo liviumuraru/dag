@@ -6,6 +6,7 @@ import {
   Graph,
   GraphSnapshot,
   MutateResult,
+  NodeOutput,
   OnActivePolicy,
   WSFrame,
 } from './models';
@@ -29,6 +30,7 @@ export class DagApiService {
   readonly statusMessage = signal<string>('');
   readonly errorMessage = signal<string>('');
   readonly nowUnix = signal<number>(Math.floor(Date.now() / 1000));
+  readonly liveLogsByNode = signal<Record<string, string[]>>({});
 
   readonly criticalPathSet = computed(() => {
     const snap = this.snapshot();
@@ -76,6 +78,7 @@ export class DagApiService {
     if (!graphId) return;
     this.selectedGraphId.set(graphId);
     this.events.set([]);
+    this.liveLogsByNode.set({});
     this.lastSeq.set(0);
     this.connectStream(graphId, 0);
   }
@@ -119,6 +122,14 @@ export class DagApiService {
           this.events.update((prev) => [frame.event!, ...prev].slice(0, 100));
           // Fetch fresh consistent projection snapshot on event delta
           void this.refreshSnapshot();
+        } else if (frame.type === 'log' && frame.log) {
+          const nid = frame.log.node_id;
+          const prefix = frame.log.stream ? `[${frame.log.stream}] ` : '';
+          const line = `${prefix}${frame.log.text}`;
+          this.liveLogsByNode.update((prev) => ({
+            ...prev,
+            [nid]: [...(prev[nid] ?? []), line].slice(-2000),
+          }));
         }
       } catch {
         // ignore malformed frame
@@ -192,6 +203,17 @@ export class DagApiService {
         `${this.baseUrl}/v1/graphs/${encodeURIComponent(gid)}/nodes/${encodeURIComponent(nodeId)}/diff`
       )
     );
+  }
+
+  async fetchNodeOutputs(nodeId: string): Promise<NodeOutput[]> {
+    const gid = this.selectedGraphId();
+    if (!gid) return [];
+    const res = await firstValueFrom(
+      this.http.get<{ outputs: NodeOutput[] }>(
+        `${this.baseUrl}/v1/graphs/${encodeURIComponent(gid)}/nodes/${encodeURIComponent(nodeId)}/outputs`
+      )
+    );
+    return res.outputs ?? [];
   }
 
   async fetchArtifactContent(hash: string): Promise<string> {
