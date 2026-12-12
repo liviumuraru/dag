@@ -1,0 +1,25 @@
+# Build & runtime artifacts
+/dag
+/bin/
+.dag/
+
+# UI build dependencies (dist/browser is built before go build; keep .gitkeep so go:embed compiles on fresh clones)
+ui/node_modules/
+ui/.angular/
+ui/dist/*
+!ui/dist/browser/
+ui/dist/browser/*
+!ui/dist/browser/.gitkeep
+
+# SDK build & caches
+sdk/ts/node_modules/
+sdk/ts/dist/
+**/__pycache__/
+*.pyc
+sdk/py/.pytest_cache/
+sdk/py/*.egg-info/
+sdk/py/.venv/
+
+# OS / Editor
+.DS_Store
+*.swp
