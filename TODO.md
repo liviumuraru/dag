@@ -32,6 +32,13 @@
 - [ ] **Per-node least-privilege principle**
   - Enforce minimal per-node permissions on every leased attempt: explicit `read_scope` alongside `write_scope`, read-only worktrees for pure/verifier nodes, scoped tool/command allowlists, contract-declared secret/env-var injection (no ambient host secrets), and per-node network egress controls (`none | allowlist | full`).
 
+- [ ] **Versioning (Binary, CLI, API/Plan Schema & Releases)**
+  - Stamp the `dag` binary at build time via `-ldflags` (`version`, `git commit`, `build date`, `dirty` state) and expose it via `dag version` / `dag --version`, `GET /healthz`, and the UI footer so operators can immediately verify whether the installed binary and running daemon match `main` or a release tag.
+  - Add explicit schema versioning for `graph.yaml` plans, `.dag/config.json`, SQLite migrations, and `/v1` API compatibility checks, plus SemVer git tagging and automated release builds.
+
+- [ ] **Specify `dag serve` start port**
+  - Add a first-class `--port` / `-p` flag on `dag serve` (in addition to `--addr`), allow persisting a default start port in `.dag/config.json` (`dag config`), and support a configurable port range / auto-increment fallback when the requested start port is already in use while recording the bound address in `.dag/daemon.json`.
+
 - [ ] **UI Tier-Agent Configuration Panel**
   - Wire a "Tier Defaults" modal/tab in the Angular UI directly to `GET /v1/config` and `PUT /v1/config` so operators can switch default models (`fast`, `standard`, `frontier`, e.g., `gemini-4-hydrogen`, `gemini-4-neon`, `claude-sonnet`) and shadow cost rates from the browser without dropping to the CLI.
 
