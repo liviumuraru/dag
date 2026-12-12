@@ -18,7 +18,7 @@ import * as yaml from 'js-yaml';
 
 import { DagApiService } from './dag-api.service';
 import { LayoutService } from './layout.service';
-import { Artifact, DagEdge, DagNode, GraphSnapshot, NodeKind, OnActivePolicy, Tier } from './models';
+import { Artifact, DagEdge, DagNode, GraphSnapshot, NodeKind, NodeOutput, OnActivePolicy, Tier } from './models';
 
 export interface FlowNodeData {
   node: DagNode;
@@ -157,6 +157,49 @@ export class AppComponent implements OnInit, OnDestroy {
   nodeDiffMeta = signal<string>('');
   artifactPreview = signal<{ name: string; hash: string; text: string } | null>(null);
   rejectReason = '';
+
+  // Agent Output viewer state
+  nodeOutputs = signal<NodeOutput[]>([]);
+  selectedOutputId = signal<string>('');
+  agentOutputText = signal<string>('');
+  agentOutputLoading = signal<boolean>(false);
+  agentOutputSearch = signal<string>('');
+  agentOutputCopied = signal<boolean>(false);
+
+  readonly selectedNodeOutput = computed<NodeOutput | null>(() => {
+    const list = this.nodeOutputs();
+    if (list.length === 0) return null;
+    const id = this.selectedOutputId();
+    return list.find((o) => o.output_id === id) ?? list[0];
+  });
+
+  readonly effectiveAgentOutputText = computed<string>(() => {
+    const saved = this.agentOutputText();
+    if (saved) return saved;
+    const nid = this.selectedNodeId();
+    if (!nid) return '';
+    const live = this.api.liveLogsByNode()[nid];
+    return live && live.length > 0 ? live.join('\n') : '';
+  });
+
+  readonly agentOutputTotalLines = computed<number>(() => {
+    const txt = this.effectiveAgentOutputText();
+    return txt ? txt.split('\n').length : 0;
+  });
+
+  readonly filteredAgentOutputLines = computed<Array<{ num: number; text: string }>>(() => {
+    const txt = this.effectiveAgentOutputText();
+    if (!txt) return [];
+    const q = this.agentOutputSearch().trim().toLowerCase();
+    const lines = txt.split('\n');
+    const res: Array<{ num: number; text: string }> = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (!q || lines[i].toLowerCase().includes(q)) {
+        res.push({ num: i + 1, text: lines[i] });
+      }
+    }
+    return res;
+  });
 
   // Modals
   showLegendModal = signal<boolean>(false);
@@ -572,6 +615,9 @@ export class AppComponent implements OnInit, OnDestroy {
     this.artifactPreview.set(null);
     this.nodeDiff.set('');
     this.nodeDiffMeta.set('');
+    this.agentOutputSearch.set('');
+    this.agentOutputCopied.set(false);
+    void this.loadNodeOutputs(node.node_id);
     try {
       const res = await this.api.fetchNodeDiff(node.node_id);
       this.nodeDiff.set(res.diff ?? '');
@@ -588,6 +634,10 @@ export class AppComponent implements OnInit, OnDestroy {
   closeInspector(): void {
     this.selectedNodeId.set(null);
     this.draft = null;
+    this.nodeOutputs.set([]);
+    this.selectedOutputId.set('');
+    this.agentOutputText.set('');
+    this.agentOutputSearch.set('');
   }
 
   // Form array helpers
@@ -1042,6 +1092,113 @@ export class AppComponent implements OnInit, OnDestroy {
         text: JSON.stringify(a.meta ?? {}, null, 2),
       });
     }
+  }
+
+  // --- Agent Output Inspection ---
+
+  async loadNodeOutputs(nodeId: string): Promise<void> {
+    this.agentOutputLoading.set(true);
+    try {
+      let list = await this.api.fetchNodeOutputs(nodeId);
+      if (list.length === 0) {
+        list = (this.api.snapshot()?.outputs ?? []).filter((o) => o.node_id === nodeId);
+      }
+      if (this.selectedNodeId() !== nodeId) return;
+      this.nodeOutputs.set(list);
+      if (list.length === 0) {
+        this.selectedOutputId.set('');
+        this.agentOutputText.set('');
+        return;
+      }
+      const currentId = this.selectedOutputId();
+      const target = list.find((o) => o.output_id === currentId) ?? list[0];
+      this.selectedOutputId.set(target.output_id);
+      await this.fetchSelectedOutputContent(target);
+    } catch {
+      if (this.selectedNodeId() === nodeId) {
+        const fallback = (this.api.snapshot()?.outputs ?? []).filter((o) => o.node_id === nodeId);
+        this.nodeOutputs.set(fallback);
+        if (fallback.length > 0) {
+          this.selectedOutputId.set(fallback[0].output_id);
+          await this.fetchSelectedOutputContent(fallback[0]);
+        } else {
+          this.selectedOutputId.set('');
+          this.agentOutputText.set('');
+        }
+      }
+    } finally {
+      if (this.selectedNodeId() === nodeId) {
+        this.agentOutputLoading.set(false);
+      }
+    }
+  }
+
+  async selectNodeOutput(outputId: string): Promise<void> {
+    this.selectedOutputId.set(outputId);
+    const target = this.nodeOutputs().find((o) => o.output_id === outputId);
+    if (!target) {
+      this.agentOutputText.set('');
+      return;
+    }
+    this.agentOutputLoading.set(true);
+    try {
+      await this.fetchSelectedOutputContent(target);
+    } finally {
+      this.agentOutputLoading.set(false);
+    }
+  }
+
+  private async fetchSelectedOutputContent(out: NodeOutput): Promise<void> {
+    try {
+      const text = await this.api.fetchArtifactContent(out.artifact_id);
+      if (this.selectedOutputId() === out.output_id) {
+        this.agentOutputText.set(text);
+      }
+    } catch {
+      if (this.selectedOutputId() === out.output_id) {
+        this.agentOutputText.set('');
+      }
+    }
+  }
+
+  async refreshSelectedNodeOutputs(): Promise<void> {
+    const nid = this.selectedNodeId();
+    if (!nid) return;
+    await this.loadNodeOutputs(nid);
+  }
+
+  async copyAgentOutput(): Promise<void> {
+    const txt = this.effectiveAgentOutputText();
+    if (!txt) return;
+    try {
+      await navigator.clipboard.writeText(txt);
+      this.agentOutputCopied.set(true);
+      setTimeout(() => this.agentOutputCopied.set(false), 1800);
+    } catch {
+      this.api.errorMessage.set('Clipboard copy blocked by browser.');
+    }
+  }
+
+  downloadAgentOutput(): void {
+    const txt = this.effectiveAgentOutputText();
+    const nid = this.selectedNodeId() ?? 'node';
+    if (!txt) return;
+    const out = this.selectedNodeOutput();
+    const suffix = out ? `a${out.attempt}-${out.role}` : 'live';
+    const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${nid}-${suffix}.log`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  formatBytes(bytes: number | undefined): string {
+    const b = Math.max(0, bytes ?? 0);
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(2)} MB`;
   }
 
   // --- Formatting & Style Helpers ---

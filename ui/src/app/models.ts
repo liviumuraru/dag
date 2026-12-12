@@ -151,6 +151,19 @@ export interface Artifact {
   created_at: number;
 }
 
+export interface NodeOutput {
+  output_id: string;
+  graph_id: string;
+  node_id: string;
+  attempt: number;
+  role: 'executor' | 'verifier';
+  worker_id?: string;
+  artifact_id: string;
+  byte_size: number;
+  summary?: string;
+  created_at: number;
+}
+
 export interface Worker {
   worker_id: string;
   runtime: string;
@@ -179,6 +192,7 @@ export interface GraphSnapshot {
   edges: DagEdge[];
   active_leases: Lease[];
   artifacts: Artifact[];
+  outputs?: NodeOutput[];
   workers: Worker[];
   last_seq: number;
   critical_path: string[];
@@ -192,6 +206,8 @@ export interface WSFrame {
   log?: {
     graph_id: string;
     node_id: string;
+    lease_id?: string;
+    stream?: string;
     text: string;
     timestamp: number;
   };
