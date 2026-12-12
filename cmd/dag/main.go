@@ -15,6 +15,7 @@ import (
 
 	"github.com/liviumuraru/dag/internal/artifacts"
 	"github.com/liviumuraru/dag/internal/client"
+	"github.com/liviumuraru/dag/internal/config"
 	"github.com/liviumuraru/dag/internal/engine"
 	"github.com/liviumuraru/dag/internal/gitws"
 	"github.com/liviumuraru/dag/internal/mcp"
@@ -65,6 +66,7 @@ func main() {
 
 	root.AddCommand(
 		cmdInit(&gf),
+		cmdConfig(&gf),
 		cmdServe(&gf),
 		cmdMCP(&gf),
 		cmdPlan(&gf),
@@ -229,11 +231,18 @@ func cmdServe(gf *globalFlags) *cobra.Command {
 			}
 			defer rc.Close()
 
-			rc.router.ShadowRates = model.TierShadowRates{
-				FastUSDPerRun:     shadowFast,
-				StandardUSDPerRun: shadowStandard,
-				FrontierUSDPerRun: shadowFrontier,
+			cfg, _ := config.Load(rc.dataDir)
+			rates := cfg.ToShadowRates()
+			if cmd.Flags().Changed("shadow-fast") {
+				rates.FastUSDPerRun = shadowFast
 			}
+			if cmd.Flags().Changed("shadow-standard") {
+				rates.StandardUSDPerRun = shadowStandard
+			}
+			if cmd.Flags().Changed("shadow-frontier") {
+				rates.FrontierUSDPerRun = shadowFrontier
+			}
+			rc.router.ShadowRates = rates
 			rc.router.StartReaper(ctx, reapInterval)
 
 			// Write .dag/daemon.json for zero-config CLI/MCP discovery

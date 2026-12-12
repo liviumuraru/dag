@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/liviumuraru/dag/internal/config"
 )
 
 func TestRunInitSetsUpWorkspaceSkillsAndGitignore(t *testing.T) {
@@ -64,13 +67,52 @@ func TestRunInitSetsUpWorkspaceSkillsAndGitignore(t *testing.T) {
 
 	// Running init a second time should be idempotent (not re-modify .gitignore)
 	res2, err := runInit(ctx, initOptions{
-		TargetDir:  repoDir,
-		SkillsMode: "local",
+		TargetDir:      repoDir,
+		SkillsMode:     "local",
+		NonInteractive: true,
 	})
 	if err != nil {
 		t.Fatalf("second runInit: %v", err)
 	}
 	if res2.GitignoreUpdated {
 		t.Fatalf("expected second runInit not to duplicate .dag/ in .gitignore")
+	}
+}
+
+func TestRunInitInteractiveTierModelPrompts(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// Simulate user entering custom fast & standard models and pressing Enter for frontier default
+	in := strings.NewReader("hydrogen-fast\nneon-std\n\n")
+	var out bytes.Buffer
+
+	res, err := runInit(ctx, initOptions{
+		TargetDir:      dir,
+		SkillsMode:     "none",
+		NoGitignore:    true,
+		NonInteractive: false,
+		PromptIn:       in,
+		PromptOut:      &out,
+	})
+	if err != nil {
+		t.Fatalf("interactive runInit: %v", err)
+	}
+	if res.TierAgents["fast"].Model != "hydrogen-fast" {
+		t.Fatalf("expected fast=hydrogen-fast, got %+v", res.TierAgents["fast"])
+	}
+	if res.TierAgents["standard"].Model != "neon-std" {
+		t.Fatalf("expected standard=neon-std, got %+v", res.TierAgents["standard"])
+	}
+	if res.TierAgents["frontier"].Model != "gemini-4-neon-high" {
+		t.Fatalf("expected frontier default gemini-4-neon-high, got %+v", res.TierAgents["frontier"])
+	}
+
+	loaded, err := config.Load(res.DataDir)
+	if err != nil {
+		t.Fatalf("load saved config: %v", err)
+	}
+	if loaded.TierAgents["fast"].Model != "hydrogen-fast" || loaded.TierAgents["standard"].Model != "neon-std" {
+		t.Fatalf("expected persisted tier models, got %+v", loaded.TierAgents)
 	}
 }
