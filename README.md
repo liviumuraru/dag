@@ -36,6 +36,10 @@ dag init
 
 # Start the local HTTP/WebSocket daemon + live browser control plane
 dag serve --addr 127.0.0.1:7474 --ui
+
+# Optional: customize per-run shadow USD estimates for subscription workers
+dag serve --addr 127.0.0.1:7474 --ui \
+  --shadow-fast 0.015 --shadow-standard 0.060 --shadow-frontier 0.250
 ```
 
 *(Tip: use `dag init --skills global` if you also want the skills installed globally to `~/.gemini/config/skills/` and `~/.claude/skills/`.)*
@@ -60,7 +64,7 @@ Open **[http://127.0.0.1:7474](http://127.0.0.1:7474)** in your browser.
    > *"Use the `dag-verifier` skill. Loop on graph `g1` claiming `--role verifier --caps review:go,review:security --tier standard` and grade diffs strictly against the rubric."*
 
 4. **Supervise & Mutate Live in the Browser UI (`http://127.0.0.1:7474`):**
-   - Click any node to edit its contract via the **Form** (or **YAML**) editor, inspect artifacts and colored **Git diffs**, or inspect failing test/critic reports.
+   - Click any node to open it in the **resizable Inspector** panel (drag its left edge to widen diffs or contract YAML; node selection remains **stable** across live WebSocket graph updates) to edit its contract via the **Form** (or **YAML**) editor, inspect artifacts and colored **Git diffs**, or review failing test/critic reports.
    - Drag between node handles to add edges, click **Split Node** to break a stuck task mid-flight (preserving its partial worktree diff as a hint), **Merge** nodes, **Force STALE**, **Pause**, or **Approve / Reject** `AWAITING_HUMAN` gates.
 
 5. **Apply the Verified Output Branch:**
@@ -136,6 +140,19 @@ Open **[http://127.0.0.1:7474](http://127.0.0.1:7474)** in your browser.
 - **`v12`**: Graph **version** used for Optimistic Concurrency Control (OCC) so concurrent mutations never overwrite each other.
 - **`LIVE WS` / `seq #42`**: Real-time WebSocket delta stream status and latest immutable event-log sequence number.
 - **`on_active`** (`PREEMPT` / `DRAIN_THEN_RECONCILE` / `REJECT`): Controls how live edits affect currently `RUNNING` nodes (`PREEMPT` immediately revokes active leases via fencing token; `DRAIN_THEN_RECONCILE` lets active attempts finish then checks digests; `REJECT` aborts the edit with HTTP `409`).
+- **Resizable Inspector & Stable Node Selection**: Drag the Inspector's left border to resize the panel while reviewing diffs or YAML; the selected node stays pinned in the Inspector across real-time WebSocket refreshes.
+
+### Subscription Utilization & Shadow Cost Tracking
+Subscription-backed agents (such as Antigravity or Claude Pro/Max) do not report per-call API dollar invoices. Instead of displaying a misleading `$0.00` burn, `dag` automatically tracks per-graph and per-node **utilization** (attempt counts, wall-clock compute time, zero-token merges, early-cutoff hits) alongside tier-weighted **shadow USD** estimates:
+
+- **`BillingMode`** (`utilization.billing_mode` on graph snapshots):
+  - **`subscription`**: Default when no worker reports explicit API spend. The top-bar **Burn** indicator switches cleanly to **`Sub · N runs · <time> · ~$X.XXXX est`**, showing runs, cumulative compute time, and equivalent shadow USD.
+  - **`api`**: Active when all metered runs report actual pay-per-token spend (`--cost-usd` / `--input-tokens` / `--output-tokens` on `dag submit`).
+  - **`hybrid`**: Active when a graph mixes subscription workers and pay-per-token API workers, surfacing both actual API spend and subscription shadow estimates.
+- **Configurable Tier Shadow Rates (`dag serve`)**: Override the default per-attempt equivalent USD rates when starting the daemon:
+  - `--shadow-fast` *(default `0.015`)* — shadow USD per `fast`-tier attempt
+  - `--shadow-standard` *(default `0.060`)* — shadow USD per `standard`-tier attempt
+  - `--shadow-frontier` *(default `0.250`)* — shadow USD per `frontier`-tier attempt
 
 ---
 

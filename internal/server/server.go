@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/liviumuraru/dag/internal/config"
 	"github.com/liviumuraru/dag/internal/engine"
 	"github.com/liviumuraru/dag/internal/model"
 	"github.com/liviumuraru/dag/internal/router"
@@ -93,9 +94,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/graphs/{id}/nodes/{nodeId}/logs", s.handlePostLog)
 	s.mux.HandleFunc("POST /v1/graphs/{id}/git-apply", s.handleGitApply)
 
-	// Workers
+	// Workers & Config
 	s.mux.HandleFunc("POST /v1/workers/register", s.handleRegisterWorker)
 	s.mux.HandleFunc("GET /v1/workers", s.handleListWorkers)
+	s.mux.HandleFunc("GET /v1/config", s.handleGetConfig)
+	s.mux.HandleFunc("PUT /v1/config", s.handlePutConfig)
 
 	// Leases
 	s.mux.HandleFunc("POST /v1/leases/claim", s.handleClaim)
@@ -249,6 +252,34 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"workers": workers})
+}
+
+func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
+	cfg, err := config.Load(s.Engine.DataDir)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, cfg)
+}
+
+func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
+	var cfg config.Config
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeErr(w, model.NewValidationError("invalid config json: %v", err))
+		return
+	}
+	if err := config.Save(s.Engine.DataDir, &cfg); err != nil {
+		writeErr(w, err)
+		return
+	}
+	reloaded, err := config.Load(s.Engine.DataDir)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	s.Router.ShadowRates = reloaded.ToShadowRates()
+	writeJSON(w, http.StatusOK, reloaded)
 }
 
 func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {

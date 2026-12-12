@@ -100,6 +100,51 @@ func ParseTier(s string) Tier {
 	}
 }
 
+// TierShadowRates defines per-attempt shadow-cost USD estimates by worker tier for subscription billing.
+type TierShadowRates struct {
+	FastUSDPerRun     float64 `json:"fast_usd_per_run"`
+	StandardUSDPerRun float64 `json:"standard_usd_per_run"`
+	FrontierUSDPerRun float64 `json:"frontier_usd_per_run"`
+}
+
+// DefaultTierShadowRates returns the default shadow-cost USD rates per attempt by tier.
+func DefaultTierShadowRates() TierShadowRates {
+	return TierShadowRates{
+		FastUSDPerRun:     0.015,
+		StandardUSDPerRun: 0.060,
+		FrontierUSDPerRun: 0.250,
+	}
+}
+
+// RateForTier returns the shadow-cost USD rate for a given tier.
+func (r TierShadowRates) RateForTier(t Tier) float64 {
+	switch t {
+	case TierStandard:
+		return r.StandardUSDPerRun
+	case TierFrontier:
+		return r.FrontierUSDPerRun
+	default:
+		return r.FastUSDPerRun
+	}
+}
+
+// UtilizationSummary aggregates execution utilization, compute time, token counts, and shadow cost for a graph.
+type UtilizationSummary struct {
+	TotalAttempts     int                `json:"total_attempts"`
+	CompletedAttempts int                `json:"completed_attempts"`
+	ActiveLeases      int                `json:"active_leases"`
+	TotalComputeSec   int64              `json:"total_compute_sec"`
+	TotalInputTokens  int64              `json:"total_input_tokens"`
+	TotalOutputTokens int64              `json:"total_output_tokens"`
+	ActualSpentUSD    float64            `json:"actual_spent_usd"`
+	ShadowSpentUSD    float64            `json:"shadow_spent_usd"`
+	ZeroTokenMerges   int                `json:"zero_token_merges"`
+	EarlyCutoffHits   int                `json:"early_cutoff_hits"`
+	AttemptsByTier    map[string]int     `json:"attempts_by_tier,omitempty"`
+	ShadowUSDByTier   map[string]float64 `json:"shadow_usd_by_tier,omitempty"`
+	BillingMode       string             `json:"billing_mode"`
+}
+
 // EdgeKind distinguishes data-carrying edges from pure ordering constraints.
 type EdgeKind string
 
@@ -158,16 +203,20 @@ const (
 
 // Graph represents a persisted DAG workflow.
 type Graph struct {
-	GraphID    string   `json:"graph_id"`
-	Title      string   `json:"title"`
-	RepoRoot   string   `json:"repo_root,omitempty"`
-	BaseCommit string   `json:"base_commit,omitempty"`
-	Version    int64    `json:"version"`
-	Paused     bool     `json:"paused"`
-	BudgetUSD  *float64 `json:"budget_usd,omitempty"`
-	SpentUSD   float64  `json:"spent_usd"`
-	CreatedAt  int64    `json:"created_at"`
-	UpdatedAt  int64    `json:"updated_at"`
+	GraphID        string   `json:"graph_id"`
+	Title          string   `json:"title"`
+	RepoRoot       string   `json:"repo_root,omitempty"`
+	BaseCommit     string   `json:"base_commit,omitempty"`
+	Version        int64    `json:"version"`
+	Paused         bool     `json:"paused"`
+	BudgetUSD      *float64 `json:"budget_usd,omitempty"`
+	SpentUSD       float64  `json:"spent_usd"`
+	ShadowSpentUSD float64  `json:"shadow_spent_usd,omitempty"`
+	ComputeSec     int64    `json:"compute_sec,omitempty"`
+	InputTokens    int64    `json:"input_tokens,omitempty"`
+	OutputTokens   int64    `json:"output_tokens,omitempty"`
+	CreatedAt      int64    `json:"created_at"`
+	UpdatedAt      int64    `json:"updated_at"`
 }
 
 // Contract defines a node's declarative Definition of Done.
@@ -398,6 +447,10 @@ type Node struct {
 	LastError          *FailureReport `json:"last_error,omitempty"`
 	ReadySince         int64          `json:"ready_since,omitempty"`
 	SpentUSD           float64        `json:"spent_usd,omitempty"`
+	ShadowSpentUSD     float64        `json:"shadow_spent_usd,omitempty"`
+	ComputeSec         int64          `json:"compute_sec,omitempty"`
+	InputTokens        int64          `json:"input_tokens,omitempty"`
+	OutputTokens       int64          `json:"output_tokens,omitempty"`
 	Draining           bool           `json:"draining,omitempty"`
 }
 
@@ -625,14 +678,15 @@ type MutateResult struct {
 
 // GraphSnapshot is the complete state of a graph returned by GET /v1/graphs/{id} and WS initial frame.
 type GraphSnapshot struct {
-	Graph        Graph        `json:"graph"`
-	Nodes        []Node       `json:"nodes"`
-	Edges        []Edge       `json:"edges"`
-	ActiveLeases []Lease      `json:"active_leases"`
-	Artifacts    []Artifact   `json:"artifacts"`
-	Workers      []Worker     `json:"workers"`
-	LastSeq      int64        `json:"last_seq"`
-	CriticalPath []string     `json:"critical_path"`
+	Graph        Graph               `json:"graph"`
+	Nodes        []Node              `json:"nodes"`
+	Edges        []Edge              `json:"edges"`
+	ActiveLeases []Lease             `json:"active_leases"`
+	Artifacts    []Artifact          `json:"artifacts"`
+	Workers      []Worker            `json:"workers"`
+	LastSeq      int64               `json:"last_seq"`
+	CriticalPath []string            `json:"critical_path"`
+	Utilization  *UtilizationSummary `json:"utilization,omitempty"`
 }
 
 // Semantic Error Types mapped to HTTP status codes and CLI exit codes.

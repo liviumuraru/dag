@@ -463,3 +463,90 @@ func TestSemanticVerifierSeparationAndHumanGateAndBlockedBySpec(t *testing.T) {
 		t.Fatalf("expected BLOCKED_BY_SPEC -> NEEDS_REPLAN immediately, got err=%v node=%+v", err, failedNode)
 	}
 }
+
+func TestSubscriptionUtilizationAndShadowCost(t *testing.T) {
+	ctx := context.Background()
+	eng, rtr, _ := newTestRouter(t)
+
+	plan := model.PlanSpec{
+		Title: "Subscription Utilization Test",
+		Nodes: []model.Contract{
+			{
+				ID:        "sub-fast",
+				Kind:      model.NodeKindGeneric,
+				Goal:      "run on subscription fast worker",
+				Execution: model.ExecutionSpec{MinTier: model.TierFast},
+			},
+			{
+				ID:        "api-std",
+				Kind:      model.NodeKindGeneric,
+				Goal:      "run on API-billed standard worker",
+				Execution: model.ExecutionSpec{MinTier: model.TierStandard},
+			},
+		},
+	}
+	if _, err := eng.ApplyPlan(ctx, "g-util", "", "orchestrator", plan); err != nil {
+		t.Fatalf("apply plan: %v", err)
+	}
+
+	// 1. Subscription worker submits with cost_usd == 0 -> shadow cost derived from fast tier rate ($0.015)
+	c1, err := rtr.Claim(ctx, router.ClaimRequest{
+		GraphID: "g-util", WorkerID: "sub-w1", Model: "gemini-4-hydrogen", Tier: model.TierFast, NodeID: "sub-fast",
+	})
+	if err != nil {
+		t.Fatalf("claim sub-fast: %v", err)
+	}
+	if _, err := rtr.Submit(ctx, router.SubmitRequest{
+		LeaseID: c1.Lease.LeaseID, FencingToken: c1.Lease.FencingToken,
+	}); err != nil {
+		t.Fatalf("submit sub-fast: %v", err)
+	}
+
+	snap1, err := eng.GetSnapshot(ctx, "g-util")
+	if err != nil || snap1.Utilization == nil {
+		t.Fatalf("expected utilization summary, err=%v", err)
+	}
+	u1 := snap1.Utilization
+	if u1.BillingMode != "subscription" {
+		t.Fatalf("expected BillingMode=subscription, got %q", u1.BillingMode)
+	}
+	if u1.ActualSpentUSD != 0 {
+		t.Fatalf("expected ActualSpentUSD=0 on subscription, got %f", u1.ActualSpentUSD)
+	}
+	if u1.ShadowSpentUSD != model.DefaultTierShadowRates().FastUSDPerRun {
+		t.Fatalf("expected ShadowSpentUSD=%f, got %f", model.DefaultTierShadowRates().FastUSDPerRun, u1.ShadowSpentUSD)
+	}
+	if u1.TotalComputeSec < 1 || u1.AttemptsByTier["fast"] != 1 {
+		t.Fatalf("expected compute>=1 and fast attempts=1, got %+v", u1)
+	}
+
+	// 2. API worker submits with explicit cost_usd > 0 -> BillingMode becomes "hybrid"
+	c2, err := rtr.Claim(ctx, router.ClaimRequest{
+		GraphID: "g-util", WorkerID: "api-w2", Model: "claude-sonnet", Tier: model.TierStandard, NodeID: "api-std",
+	})
+	if err != nil {
+		t.Fatalf("claim api-std: %v", err)
+	}
+	if _, err := rtr.Submit(ctx, router.SubmitRequest{
+		LeaseID: c2.Lease.LeaseID, FencingToken: c2.Lease.FencingToken,
+		InputTokens: 1000, OutputTokens: 500, CostUSD: 0.042,
+	}); err != nil {
+		t.Fatalf("submit api-std: %v", err)
+	}
+
+	snap2, err := eng.GetSnapshot(ctx, "g-util")
+	if err != nil || snap2.Utilization == nil {
+		t.Fatalf("get snapshot 2: %v", err)
+	}
+	u2 := snap2.Utilization
+	if u2.BillingMode != "hybrid" {
+		t.Fatalf("expected BillingMode=hybrid, got %q", u2.BillingMode)
+	}
+	if u2.ActualSpentUSD != 0.042 || u2.TotalInputTokens != 1000 || u2.TotalOutputTokens != 500 {
+		t.Fatalf("unexpected api metrics: %+v", u2)
+	}
+	expectedShadow := model.DefaultTierShadowRates().FastUSDPerRun + 0.042
+	if u2.ShadowSpentUSD < expectedShadow-1e-6 || u2.ShadowSpentUSD > expectedShadow+1e-6 {
+		t.Fatalf("expected ShadowSpentUSD=%.4f, got %.4f", expectedShadow, u2.ShadowSpentUSD)
+	}
+}

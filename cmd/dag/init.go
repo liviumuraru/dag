@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/liviumuraru/dag/internal/artifacts"
+	"github.com/liviumuraru/dag/internal/config"
 	"github.com/liviumuraru/dag/internal/gitws"
 	"github.com/liviumuraru/dag/internal/model"
 	"github.com/liviumuraru/dag/internal/store"
@@ -19,47 +21,74 @@ import (
 )
 
 type initOptions struct {
-	TargetDir   string
-	DataDir     string
-	SkillsMode  string // local | agy | claude | global | all | none
-	NoGitignore bool
+	TargetDir      string
+	DataDir        string
+	SkillsMode     string // local | agy | claude | global | all | none
+	NoGitignore    bool
+	FastModel      string
+	StandardModel  string
+	FrontierModel  string
+	Runtime        string
+	NonInteractive bool
+	PromptIn       io.Reader
+	PromptOut      io.Writer
 }
 
 type initResult struct {
-	Initialized      bool     `json:"initialized"`
-	WorkspaceDir     string   `json:"workspace_dir"`
-	DataDir          string   `json:"data_dir"`
-	DBPath           string   `json:"db_path"`
-	RepoRoot         string   `json:"repo_root,omitempty"`
-	BaseCommit       string   `json:"base_commit,omitempty"`
-	GitVersion       string   `json:"git_version,omitempty"`
-	GitignoreUpdated bool     `json:"gitignore_updated"`
-	SkillsInstalled  []string `json:"skills_installed,omitempty"`
-	DagBinaryInPath  string   `json:"dag_binary_in_path,omitempty"`
-	Warnings         []string `json:"warnings,omitempty"`
+	Initialized      bool                        `json:"initialized"`
+	WorkspaceDir     string                      `json:"workspace_dir"`
+	DataDir          string                      `json:"data_dir"`
+	DBPath           string                      `json:"db_path"`
+	ConfigPath       string                      `json:"config_path"`
+	TierAgents       map[string]config.TierAgent `json:"tier_agents,omitempty"`
+	RepoRoot         string                      `json:"repo_root,omitempty"`
+	BaseCommit       string                      `json:"base_commit,omitempty"`
+	GitVersion       string                      `json:"git_version,omitempty"`
+	GitignoreUpdated bool                        `json:"gitignore_updated"`
+	SkillsInstalled  []string                    `json:"skills_installed,omitempty"`
+	DagBinaryInPath  string                      `json:"dag_binary_in_path,omitempty"`
+	Warnings         []string                    `json:"warnings,omitempty"`
 }
 
 func cmdInit(gf *globalFlags) *cobra.Command {
 	var repo string
 	var skillsMode string
 	var noGitignore bool
+	var fastModel, standardModel, frontierModel, runtimeName string
+	var nonInteractive bool
 
 	cmd := &cobra.Command{
 		Use:   "init",
-		Short: "Initialize .dag workspace, install agent skills, and verify dag readiness in the current directory",
+		Short: "Initialize .dag workspace, configure tier models, install agent skills, and verify readiness",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			res, err := runInit(cmd.Context(), initOptions{
-				TargetDir:   repo,
-				DataDir:     gf.DataDir,
-				SkillsMode:  skillsMode,
-				NoGitignore: noGitignore,
-			})
+			opts := initOptions{
+				TargetDir:      repo,
+				DataDir:        gf.DataDir,
+				SkillsMode:     skillsMode,
+				NoGitignore:    noGitignore,
+				FastModel:      fastModel,
+				StandardModel:  standardModel,
+				FrontierModel:  frontierModel,
+				Runtime:        runtimeName,
+				NonInteractive: nonInteractive || gf.JSON || !isInteractiveTerminal(os.Stdin),
+				PromptIn:       os.Stdin,
+				PromptOut:      os.Stderr,
+			}
+			res, err := runInit(cmd.Context(), opts)
 			if err != nil {
 				return err
 			}
 			printOutput(gf, res, func() {
 				fmt.Printf("Initialized dag workspace in %s\n", res.WorkspaceDir)
 				fmt.Printf("  State DB:   %s (SQLite WAL verified)\n", res.DBPath)
+				fmt.Printf("  Config:     %s\n", res.ConfigPath)
+				if len(res.TierAgents) > 0 {
+					fmt.Printf("  Tier Models:\n")
+					for _, t := range []string{"fast", "standard", "frontier"} {
+						a := res.TierAgents[t]
+						fmt.Printf("              - %-8s -> %s (%s, ~$%.4f/run)\n", t, a.Model, a.Runtime, a.ShadowUSDPerRun)
+					}
+				}
 				if res.RepoRoot != "" {
 					shortSHA := res.BaseCommit
 					if len(shortSHA) > 12 {
@@ -84,7 +113,7 @@ func cmdInit(gf *globalFlags) *cobra.Command {
 				for _, w := range res.Warnings {
 					fmt.Printf("  Warning:    %s\n", w)
 				}
-				fmt.Printf("\nNext: run `dag serve --ui` and open http://127.0.0.1:7474\n")
+				fmt.Printf("\nNext: run `dag serve --ui` and open http://127.0.0.1:7474 (customize tiers anytime with `dag config edit`)\n")
 			})
 			return nil
 		},
@@ -93,6 +122,12 @@ func cmdInit(gf *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&repo, "repo", ".", "Target workspace or repository directory")
 	cmd.Flags().StringVar(&skillsMode, "skills", "local", "Where to install dag skills: local (.agents/skills + .claude/skills) | agy | claude | global | all | none")
 	cmd.Flags().BoolVar(&noGitignore, "no-gitignore", false, "Do not add .dag/ to .gitignore")
+	cmd.Flags().StringVar(&fastModel, "fast-model", "", "Default model for fast tier (e.g. gemini-4-hydrogen)")
+	cmd.Flags().StringVar(&standardModel, "standard-model", "", "Default model for standard tier (e.g. gemini-4-neon)")
+	cmd.Flags().StringVar(&frontierModel, "frontier-model", "", "Default model for frontier tier (e.g. gemini-4-neon-high)")
+	cmd.Flags().StringVar(&runtimeName, "runtime", "", "Default agent runtime for tiers (default: agy)")
+	cmd.Flags().BoolVarP(&nonInteractive, "yes", "y", false, "Skip interactive tier-model prompts and accept defaults/flags")
+	cmd.Flags().BoolVar(&nonInteractive, "non-interactive", false, "Alias for --yes")
 	return cmd
 }
 
@@ -146,11 +181,54 @@ func runInit(ctx context.Context, opts initOptions) (*initResult, error) {
 		return nil, err
 	}
 
+	// 1b. Load/configure tier agent models (.dag/config.json)
+	cfg, err := config.Load(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Runtime != "" {
+		for k, v := range cfg.TierAgents {
+			v.Runtime = opts.Runtime
+			cfg.TierAgents[k] = v
+		}
+	}
+	if opts.FastModel != "" {
+		a := cfg.TierAgents["fast"]
+		a.Model = opts.FastModel
+		cfg.TierAgents["fast"] = a
+	}
+	if opts.StandardModel != "" {
+		a := cfg.TierAgents["standard"]
+		a.Model = opts.StandardModel
+		cfg.TierAgents["standard"] = a
+	}
+	if opts.FrontierModel != "" {
+		a := cfg.TierAgents["frontier"]
+		a.Model = opts.FrontierModel
+		cfg.TierAgents["frontier"] = a
+	}
+
+	allExplicit := opts.FastModel != "" && opts.StandardModel != "" && opts.FrontierModel != ""
+	if !opts.NonInteractive && !allExplicit && opts.PromptIn != nil {
+		out := opts.PromptOut
+		if out == nil {
+			out = io.Discard
+		}
+		if err := promptTierModels(opts.PromptIn, out, cfg); err != nil {
+			return nil, fmt.Errorf("prompt tier models: %w", err)
+		}
+	}
+	if err := config.Save(dataDir, cfg); err != nil {
+		return nil, err
+	}
+
 	res := &initResult{
 		Initialized:  true,
 		WorkspaceDir: absTarget,
 		DataDir:      dataDir,
 		DBPath:       dbPath,
+		ConfigPath:   config.Path(dataDir),
+		TierAgents:   cfg.TierAgents,
 	}
 
 	// 2. Check Git availability, version (>= 2.38), repo info, and .gitignore hygiene
