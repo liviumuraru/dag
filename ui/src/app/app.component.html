@@ -870,10 +870,7 @@
                     <div class="flex items-center gap-1.5">
                       <span
                         class="px-1.5 py-0.5 rounded uppercase"
-                        [class.bg-cyan-500/20]="out.role === 'executor'"
-                        [class.text-cyan-300]="out.role === 'executor'"
-                        [class.bg-violet-500/20]="out.role === 'verifier'"
-                        [class.text-violet-300]="out.role === 'verifier'"
+                        [ngClass]="out.role === 'verifier' ? 'bg-violet-500/20 text-violet-300' : 'bg-cyan-500/20 text-cyan-300'"
                       >
                         {{ out.role }}
                       </span>
