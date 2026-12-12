@@ -59,5 +59,6 @@ dag submit --lease <lease_id> --token <fencing_token> \
 dag submit --lease <lease_id> --token <fencing_token> \
   --artifact output_key=./output.json --json
 ```
+- **Optional usage & cost flags (API-billed workers):** Pay-per-token API workers may pass `--input-tokens <N>`, `--output-tokens <N>`, and `--cost-usd <float>` to `dag submit` to record exact token usage and API spend. Subscription-billed workers (e.g., Antigravity, Claude Pro/Max) should omit these flags—`dag` automatically tracks utilization (run count, wall-clock compute time) and tier-based **shadow cost** (`fast` / `standard` / `frontier`).
 - Check `passed` and `state` in the JSON output.
 - If exit code is **`5`**, the lease was preempted mid-flight—discard local state and claim new work.
