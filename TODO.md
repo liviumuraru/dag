@@ -20,6 +20,12 @@
   - Display the full attached agent output in a dedicated **Agent Output** tab in the UI Inspector Drawer (searchable, attempt switcher, copy/download) and via `dag inspect <node-id> --output`.
   - **Strict isolation invariant:** Attached agent outputs are for **human/operator observability and audit only**—never automatically forwarded to downstream worker leases (downstream workers continue receiving *only* declared contract input artifacts).
 
+- [ ] **Typed contracts at every boundary**
+  - Enforce strict, explicit typed contracts across every boundary in the system: plan validation, `DATA` edge input/output schema matching (not just coarse `ArtifactType`, including JSON Schema compatibility / required field checks), artifact submit/upload validation, HTTP REST / WebSocket / MCP / SDK request & response contracts, and shared schema generation between Go (`internal/model`), Angular (`ui/src/app/models.ts`), and TS/Python SDKs.
+
+- [ ] **Each edge should show input/output data transferred**
+  - Enhance `DATA` edges on the Angular `ngx-vflow` canvas to display the actual data transferred along each edge (artifact name, `artifact_type`, short content hash, payload size or Git diff file count) and make edges clickable to inspect the exact transferred artifact payload or diff directly in a drawer/popover.
+
 - [ ] **UI Tier-Agent Configuration Panel**
   - Wire a "Tier Defaults" modal/tab in the Angular UI directly to `GET /v1/config` and `PUT /v1/config` so operators can switch default models (`fast`, `standard`, `frontier`, e.g., `gemini-4-hydrogen`, `gemini-4-neon`, `claude-sonnet`) and shadow cost rates from the browser without dropping to the CLI.
 
