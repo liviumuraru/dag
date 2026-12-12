@@ -26,6 +26,12 @@
 - [ ] **Each edge should show input/output data transferred**
   - Enhance `DATA` edges on the Angular `ngx-vflow` canvas to display the actual data transferred along each edge (artifact name, `artifact_type`, short content hash, payload size or Git diff file count) and make edges clickable to inspect the exact transferred artifact payload or diff directly in a drawer/popover.
 
+- [ ] **Isolate side-effect nodes to separate pure read/compute nodes from mutation nodes**
+  - Add an explicit effect classification on node contracts (`pure` read/compute vs. `local_mutation` vs. `external_side_effect`) so pure nodes can be freely parallelized, retried, cached, and skipped via Early Cutoff, while side-effecting nodes (deployments, API/PR writes, DB migrations, external webhooks) require explicit idempotency keys, non-speculative execution, and optional policy/human gates before firing.
+
+- [ ] **Per-node least-privilege principle**
+  - Enforce minimal per-node permissions on every leased attempt: explicit `read_scope` alongside `write_scope`, read-only worktrees for pure/verifier nodes, scoped tool/command allowlists, contract-declared secret/env-var injection (no ambient host secrets), and per-node network egress controls (`none | allowlist | full`).
+
 - [ ] **UI Tier-Agent Configuration Panel**
   - Wire a "Tier Defaults" modal/tab in the Angular UI directly to `GET /v1/config` and `PUT /v1/config` so operators can switch default models (`fast`, `standard`, `frontier`, e.g., `gemini-4-hydrogen`, `gemini-4-neon`, `claude-sonnet`) and shadow cost rates from the browser without dropping to the CLI.
 
