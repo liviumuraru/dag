@@ -422,10 +422,12 @@ func cmdStatus(gf *globalFlags) *cobra.Command {
 }
 
 func cmdInspect(gf *globalFlags) *cobra.Command {
-	var graphID string
+	var graphID, roleFilter string
+	var showOutput bool
+	var attemptFilter int
 	cmd := &cobra.Command{
 		Use:   "inspect <node-id>",
-		Short: "Inspect a node's contract, artifacts, leases, and last error",
+		Short: "Inspect a node's contract, artifacts, agent outputs, leases, and last error",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			nodeID := args[0]
@@ -434,6 +436,54 @@ func cmdInspect(gf *globalFlags) *cobra.Command {
 				return err
 			}
 			defer rc.Close()
+
+			if showOutput {
+				var outputs []model.NodeOutput
+				if rc.client != nil {
+					outputs, err = rc.client.ListNodeOutputs(cmd.Context(), graphID, nodeID)
+				} else {
+					outputs, err = rc.engine.ListNodeOutputs(cmd.Context(), graphID, nodeID)
+				}
+				if err != nil {
+					return err
+				}
+				var selected *model.NodeOutput
+				for i := range outputs {
+					o := outputs[i]
+					if attemptFilter > 0 && o.Attempt != attemptFilter {
+						continue
+					}
+					if roleFilter != "" && string(o.Role) != roleFilter {
+						continue
+					}
+					selected = &o
+					break
+				}
+				if selected == nil {
+					return &model.NotFoundError{Message: fmt.Sprintf("no attached agent output found for node %q in graph %q", nodeID, graphID)}
+				}
+				var raw []byte
+				if rc.client != nil {
+					raw, err = rc.client.GetArtifact(cmd.Context(), selected.ArtifactID)
+				} else {
+					raw, err = rc.engine.BlobStore.GetBytes(selected.ArtifactID)
+				}
+				if err != nil {
+					return err
+				}
+				if gf.JSON {
+					printOutput(gf, map[string]any{
+						"output":  selected,
+						"content": string(raw),
+					}, nil)
+					return nil
+				}
+				_, _ = os.Stdout.Write(raw)
+				if len(raw) > 0 && raw[len(raw)-1] != '\n' {
+					fmt.Println()
+				}
+				return nil
+			}
 
 			var snap *model.GraphSnapshot
 			if rc.client != nil {
@@ -452,10 +502,17 @@ func cmdInspect(gf *globalFlags) *cobra.Command {
 							arts = append(arts, a)
 						}
 					}
+					var outs []model.NodeOutput
+					for _, o := range snap.Outputs {
+						if o.NodeID == nodeID {
+							outs = append(outs, o)
+						}
+					}
 					out := map[string]any{
 						"graph_version": snap.Graph.Version,
 						"node":          n,
 						"artifacts":     arts,
+						"outputs":       outs,
 					}
 					printOutput(gf, out, nil)
 					return nil
@@ -465,6 +522,9 @@ func cmdInspect(gf *globalFlags) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&graphID, "graph", "g1", "Graph ID")
+	cmd.Flags().BoolVar(&showOutput, "output", false, "Print the latest attached full agent output / transcript for this node")
+	cmd.Flags().IntVar(&attemptFilter, "attempt", 0, "Optional attempt number filter when using --output (default: latest)")
+	cmd.Flags().StringVar(&roleFilter, "role", "", "Optional role filter (executor|verifier) when using --output")
 	return cmd
 }
 
@@ -930,7 +990,7 @@ func cmdArtifact(gf *globalFlags) *cobra.Command {
 }
 
 func cmdSubmit(gf *globalFlags) *cobra.Command {
-	var leaseID, commitMsg string
+	var leaseID, commitMsg, agentOutputPath, outputLogPath, agentOutputSummary string
 	var token, inTok, outTok int64
 	var costUSD float64
 	var commitWorktree bool
@@ -964,15 +1024,22 @@ func cmdSubmit(gf *globalFlags) *cobra.Command {
 				})
 			}
 
+			agentOutputText, err := readAgentOutputFiles(agentOutputPath, outputLogPath)
+			if err != nil {
+				return err
+			}
+
 			req := router.SubmitRequest{
-				LeaseID:        leaseID,
-				FencingToken:   token,
-				CommitWorktree: commitWorktree,
-				CommitMessage:  commitMsg,
-				Artifacts:      specs,
-				InputTokens:    inTok,
-				OutputTokens:   outTok,
-				CostUSD:        costUSD,
+				LeaseID:            leaseID,
+				FencingToken:       token,
+				CommitWorktree:     commitWorktree,
+				CommitMessage:      commitMsg,
+				Artifacts:          specs,
+				InputTokens:        inTok,
+				OutputTokens:       outTok,
+				CostUSD:            costUSD,
+				AgentOutput:        agentOutputText,
+				AgentOutputSummary: agentOutputSummary,
 			}
 
 			var resp *router.SubmitResponse
@@ -1005,13 +1072,16 @@ func cmdSubmit(gf *globalFlags) *cobra.Command {
 	cmd.Flags().Int64Var(&inTok, "input-tokens", 0, "Optional self-reported input tokens")
 	cmd.Flags().Int64Var(&outTok, "output-tokens", 0, "Optional self-reported output tokens")
 	cmd.Flags().Float64Var(&costUSD, "cost-usd", 0, "Optional self-reported cost in USD")
+	cmd.Flags().StringVar(&agentOutputPath, "agent-output", "", "Path to full agent output / transcript file to attach to this node attempt")
+	cmd.Flags().StringVar(&outputLogPath, "output-log", "", "Path to agent stdout/stderr log file to attach to this node attempt")
+	cmd.Flags().StringVar(&agentOutputSummary, "agent-output-summary", "", "Optional short summary for the attached agent output")
 	_ = cmd.MarkFlagRequired("lease")
 	_ = cmd.MarkFlagRequired("token")
 	return cmd
 }
 
 func cmdVerifyReport(gf *globalFlags) *cobra.Command {
-	var leaseID, reportPath, summary string
+	var leaseID, reportPath, summary, agentOutputPath, outputLogPath, agentOutputSummary string
 	var token int64
 	var passFlag, failFlag bool
 	var costUSD float64
@@ -1037,6 +1107,10 @@ func cmdVerifyReport(gf *globalFlags) *cobra.Command {
 			if summary != "" {
 				report.Summary = summary
 			}
+			agentOutputText, err := readAgentOutputFiles(agentOutputPath, outputLogPath)
+			if err != nil {
+				return err
+			}
 
 			rc, err := openRuntime(cmd.Context(), gf, false)
 			if err != nil {
@@ -1045,10 +1119,12 @@ func cmdVerifyReport(gf *globalFlags) *cobra.Command {
 			defer rc.Close()
 
 			req := router.VerifyReportRequest{
-				LeaseID:      leaseID,
-				FencingToken: token,
-				Report:       report,
-				CostUSD:      costUSD,
+				LeaseID:            leaseID,
+				FencingToken:       token,
+				Report:             report,
+				CostUSD:            costUSD,
+				AgentOutput:        agentOutputText,
+				AgentOutputSummary: agentOutputSummary,
 			}
 			var resp *router.SubmitResponse
 			if rc.client != nil {
@@ -1072,9 +1148,31 @@ func cmdVerifyReport(gf *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&reportPath, "report", "", "Optional structured JSON rubric report file")
 	cmd.Flags().StringVar(&summary, "summary", "", "Optional summary text")
 	cmd.Flags().Float64Var(&costUSD, "cost-usd", 0, "Optional self-reported verifier cost USD")
+	cmd.Flags().StringVar(&agentOutputPath, "agent-output", "", "Path to full verifier agent output / transcript file to attach")
+	cmd.Flags().StringVar(&outputLogPath, "output-log", "", "Path to verifier stdout/stderr log file to attach")
+	cmd.Flags().StringVar(&agentOutputSummary, "agent-output-summary", "", "Optional short summary for the attached verifier output")
 	_ = cmd.MarkFlagRequired("lease")
 	_ = cmd.MarkFlagRequired("token")
 	return cmd
+}
+
+func readAgentOutputFiles(agentOutputPath, outputLogPath string) (string, error) {
+	var parts []string
+	if agentOutputPath != "" {
+		raw, err := os.ReadFile(agentOutputPath)
+		if err != nil {
+			return "", model.NewValidationError("read --agent-output %s: %v", agentOutputPath, err)
+		}
+		parts = append(parts, string(raw))
+	}
+	if outputLogPath != "" && outputLogPath != agentOutputPath {
+		raw, err := os.ReadFile(outputLogPath)
+		if err != nil {
+			return "", model.NewValidationError("read --output-log %s: %v", outputLogPath, err)
+		}
+		parts = append(parts, string(raw))
+	}
+	return strings.Join(parts, "\n\n"), nil
 }
 
 func cmdFail(gf *globalFlags) *cobra.Command {

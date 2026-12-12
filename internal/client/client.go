@@ -290,3 +290,28 @@ func (c *Client) GitApply(ctx context.Context, graphID, branch string) (map[stri
 	err := c.doJSON(ctx, http.MethodPost, "/v1/graphs/"+url.PathEscape(graphID)+"/git-apply", map[string]any{"branch": branch}, nil, &out)
 	return out, err
 }
+
+func (c *Client) ListNodeOutputs(ctx context.Context, graphID, nodeID string) ([]model.NodeOutput, error) {
+	var out struct {
+		Outputs []model.NodeOutput `json:"outputs"`
+	}
+	ep := "/v1/graphs/" + url.PathEscape(graphID) + "/nodes/" + url.PathEscape(nodeID) + "/outputs"
+	if err := c.doJSON(ctx, http.MethodGet, ep, nil, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Outputs, nil
+}
+
+func (c *Client) AttachNodeOutput(ctx context.Context, graphID, nodeID string, payload map[string]any) (*model.NodeOutput, error) {
+	var saved model.NodeOutput
+	ep := "/v1/graphs/" + url.PathEscape(graphID) + "/nodes/" + url.PathEscape(nodeID) + "/outputs"
+	if err := c.doJSON(ctx, http.MethodPost, ep, payload, nil, &saved); err != nil {
+		return nil, err
+	}
+	return &saved, nil
+}
+
+func (c *Client) PostLog(ctx context.Context, graphID, nodeID string, payload map[string]any) error {
+	ep := "/v1/graphs/" + url.PathEscape(graphID) + "/nodes/" + url.PathEscape(nodeID) + "/logs"
+	return c.doJSON(ctx, http.MethodPost, ep, payload, nil, nil)
+}

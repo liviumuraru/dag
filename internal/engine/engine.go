@@ -138,6 +138,10 @@ func (e *Engine) GetSnapshot(ctx context.Context, graphID string) (*model.GraphS
 		if err != nil {
 			return err
 		}
+		outputs, err := tx.ListGraphOutputs(ctx, graphID)
+		if err != nil {
+			return err
+		}
 		workers, err := tx.ListWorkers(ctx)
 		if err != nil {
 			return err
@@ -214,6 +218,7 @@ func (e *Engine) GetSnapshot(ctx context.Context, graphID string) (*model.GraphS
 			Edges:        edges,
 			ActiveLeases: leases,
 			Artifacts:    arts,
+			Outputs:      outputs,
 			Workers:      workers,
 			LastSeq:      lastSeq,
 			CriticalPath: cp,
@@ -2266,4 +2271,251 @@ func sortedKeys(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// ListNodeOutputs returns all attached agent outputs for a node ordered newest-first.
+func (e *Engine) ListNodeOutputs(ctx context.Context, graphID, nodeID string) ([]model.NodeOutput, error) {
+	var out []model.NodeOutput
+	err := e.Store.WithRead(ctx, func(tx store.ReadTx) error {
+		if _, err := tx.GetNode(ctx, graphID, nodeID); err != nil {
+			return err
+		}
+		var err error
+		out, err = tx.ListNodeOutputs(ctx, graphID, nodeID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// AttachNodeOutput stores or links a full agent output / transcript to a node attempt.
+// Attached outputs are strictly isolated for human/operator inspection and never forwarded downstream.
+func (e *Engine) AttachNodeOutput(ctx context.Context, graphID, nodeID string, attempt int, role model.LeaseRole, workerID, summary string, data []byte, artifactHash string) (*model.NodeOutput, error) {
+	if role == "" {
+		role = model.LeaseRoleExecutor
+	}
+	if role != model.LeaseRoleExecutor && role != model.LeaseRoleVerifier {
+		return nil, model.NewValidationError("invalid output role %q", role)
+	}
+
+	var hash string
+	var byteSize int64
+	if artifactHash != "" {
+		raw, err := e.BlobStore.GetBytes(artifactHash)
+		if err != nil {
+			return nil, model.NewValidationError("invalid agent output artifact_hash %q: %v", artifactHash, err)
+		}
+		hash = artifactHash
+		byteSize = int64(len(raw))
+		if summary == "" {
+			summary = SummarizeAgentOutput(string(raw))
+		}
+	} else {
+		var err error
+		hash, _, byteSize, err = e.BlobStore.PutBytes(data)
+		if err != nil {
+			return nil, fmt.Errorf("store node output blob: %w", err)
+		}
+		if summary == "" {
+			summary = SummarizeAgentOutput(string(data))
+		}
+	}
+
+	now := time.Now().Unix()
+	var saved model.NodeOutput
+	var emitted []model.Event
+
+	err := e.Store.WithTx(ctx, func(tx store.Tx) error {
+		g, err := tx.GetGraph(ctx, graphID)
+		if err != nil {
+			return err
+		}
+		n, err := tx.GetNode(ctx, graphID, nodeID)
+		if err != nil {
+			return err
+		}
+		att := attempt
+		if att <= 0 {
+			att = n.Attempt
+		}
+		saved = model.NodeOutput{
+			GraphID:    graphID,
+			NodeID:     nodeID,
+			Attempt:    att,
+			Role:       role,
+			WorkerID:   workerID,
+			ArtifactID: hash,
+			ByteSize:   byteSize,
+			Summary:    summary,
+			CreatedAt:  now,
+		}
+		if err := tx.UpsertNodeOutput(ctx, saved); err != nil {
+			return err
+		}
+		// Re-read to capture stable output_id on upsert
+		if list, err := tx.ListNodeOutputs(ctx, graphID, nodeID); err == nil {
+			for _, item := range list {
+				if item.Attempt == saved.Attempt && item.Role == saved.Role {
+					saved = item
+					break
+				}
+			}
+		}
+		actor := workerID
+		if actor == "" {
+			actor = "operator"
+		}
+		ev, err := appendEvent(ctx, tx, g.GraphID, g.Version, "NodeOutputAttached", actor, map[string]any{
+			"node_id":     nodeID,
+			"attempt":     saved.Attempt,
+			"role":        saved.Role,
+			"worker_id":   saved.WorkerID,
+			"artifact_id": saved.ArtifactID,
+			"byte_size":   saved.ByteSize,
+		})
+		if err != nil {
+			return err
+		}
+		emitted = append(emitted, ev)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	e.EmitEvents(emitted)
+	return &saved, nil
+}
+
+// AppendNodeLogOutput appends a streaming log chunk to the current attempt's content-addressed node_output blob.
+func (e *Engine) AppendNodeLogOutput(ctx context.Context, graphID, nodeID, leaseID, stream, text string, ts int64) (*model.NodeOutput, error) {
+	if text == "" {
+		return nil, nil
+	}
+	if ts == 0 {
+		ts = time.Now().Unix()
+	}
+
+	var attempt int
+	role := model.LeaseRoleExecutor
+	var workerID string
+	var existingHash string
+	var existingSummary string
+
+	err := e.Store.WithRead(ctx, func(tx store.ReadTx) error {
+		n, err := tx.GetNode(ctx, graphID, nodeID)
+		if err != nil {
+			return err
+		}
+		attempt = n.Attempt
+		if leaseID != "" {
+			if l, err := tx.GetLease(ctx, leaseID); err == nil && l != nil {
+				role = l.Role
+				workerID = l.WorkerID
+			}
+		} else {
+			if leases, err := tx.ListNodeLeases(ctx, graphID, nodeID); err == nil {
+				for _, l := range leases {
+					if l.Status == model.LeaseStatusActive {
+						role = l.Role
+						workerID = l.WorkerID
+						break
+					}
+				}
+			}
+		}
+		if outs, err := tx.ListNodeOutputs(ctx, graphID, nodeID); err == nil {
+			for _, o := range outs {
+				if o.Attempt == attempt && o.Role == role {
+					existingHash = o.ArtifactID
+					existingSummary = o.Summary
+					if workerID == "" {
+						workerID = o.WorkerID
+					}
+					break
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var buf strings.Builder
+	if existingHash != "" {
+		if prevBytes, err := e.BlobStore.GetBytes(existingHash); err == nil && len(prevBytes) > 0 {
+			buf.Write(prevBytes)
+			if prevBytes[len(prevBytes)-1] != '\n' {
+				buf.WriteByte('\n')
+			}
+		}
+	}
+	if stream != "" {
+		buf.WriteString("[")
+		buf.WriteString(stream)
+		buf.WriteString("] ")
+	}
+	buf.WriteString(text)
+	if !strings.HasSuffix(text, "\n") {
+		buf.WriteByte('\n')
+	}
+
+	combined := []byte(buf.String())
+	hash, _, byteSize, err := e.BlobStore.PutBytes(combined)
+	if err != nil {
+		return nil, fmt.Errorf("store streamed log blob: %w", err)
+	}
+	summary := existingSummary
+	if summary == "" {
+		summary = SummarizeAgentOutput(string(combined))
+	}
+
+	var saved model.NodeOutput
+	err = e.Store.WithTx(ctx, func(tx store.Tx) error {
+		saved = model.NodeOutput{
+			GraphID:    graphID,
+			NodeID:     nodeID,
+			Attempt:    attempt,
+			Role:       role,
+			WorkerID:   workerID,
+			ArtifactID: hash,
+			ByteSize:   byteSize,
+			Summary:    summary,
+			CreatedAt:  ts,
+		}
+		if err := tx.UpsertNodeOutput(ctx, saved); err != nil {
+			return err
+		}
+		if list, err := tx.ListNodeOutputs(ctx, graphID, nodeID); err == nil {
+			for _, item := range list {
+				if item.Attempt == saved.Attempt && item.Role == saved.Role {
+					saved = item
+					break
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &saved, nil
+}
+
+// SummarizeAgentOutput produces a concise single-line summary from an agent transcript.
+func SummarizeAgentOutput(text string) string {
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		runes := []rune(trimmed)
+		if len(runes) > 160 {
+			return string(runes[:157]) + "..."
+		}
+		return trimmed
+	}
+	return ""
 }
