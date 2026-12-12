@@ -156,6 +156,58 @@ func (e *Engine) GetSnapshot(ctx context.Context, graphID string) (*model.GraphS
 			cp = RecomputeCriticalPaths(nodeMap, topo, edges)
 		}
 
+		// Compute Utilization & Shadow Cost Summary
+		now := time.Now().Unix()
+		util := &model.UtilizationSummary{
+			ActiveLeases:      len(leases),
+			TotalComputeSec:   g.ComputeSec,
+			TotalInputTokens:  g.InputTokens,
+			TotalOutputTokens: g.OutputTokens,
+			ActualSpentUSD:    g.SpentUSD,
+			ShadowSpentUSD:    g.ShadowSpentUSD,
+			AttemptsByTier:    make(map[string]int),
+			ShadowUSDByTier:   make(map[string]float64),
+		}
+		for _, n := range nodes {
+			util.TotalAttempts += n.Attempt
+			if n.State == model.StateDone {
+				util.CompletedAttempts++
+			}
+			tierKey := string(n.EffectiveMinTier)
+			if tierKey == "" {
+				tierKey = string(model.TierFast)
+			}
+			if n.Attempt > 0 {
+				util.AttemptsByTier[tierKey] += n.Attempt
+			}
+			if n.ShadowSpentUSD > 0 {
+				util.ShadowUSDByTier[tierKey] += n.ShadowSpentUSD
+			}
+		}
+		for _, l := range leases {
+			if l.ClaimedAt > 0 && now > l.ClaimedAt {
+				util.TotalComputeSec += now - l.ClaimedAt
+			}
+		}
+		if evs, err := tx.ListEventsAfter(ctx, graphID, 0); err == nil {
+			for _, ev := range evs {
+				switch ev.EventType {
+				case "ZeroTokenMergeSucceeded":
+					util.ZeroTokenMerges++
+				case "EarlyCutoffHit":
+					util.EarlyCutoffHits++
+				}
+			}
+		}
+		switch {
+		case util.ActualSpentUSD > 0 && util.ShadowSpentUSD > util.ActualSpentUSD+1e-9:
+			util.BillingMode = "hybrid"
+		case util.ActualSpentUSD > 0:
+			util.BillingMode = "api"
+		default:
+			util.BillingMode = "subscription"
+		}
+
 		snap = model.GraphSnapshot{
 			Graph:        *g,
 			Nodes:        nodes,
@@ -165,6 +217,7 @@ func (e *Engine) GetSnapshot(ctx context.Context, graphID string) (*model.GraphS
 			Workers:      workers,
 			LastSeq:      lastSeq,
 			CriticalPath: cp,
+			Utilization:  util,
 		}
 		return nil
 	})

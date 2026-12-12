@@ -16,6 +16,22 @@ export type NodeState =
 export type Tier = 'fast' | 'standard' | 'frontier';
 export type OnActivePolicy = 'PREEMPT' | 'DRAIN_THEN_RECONCILE' | 'REJECT';
 
+export interface UtilizationSummary {
+  total_attempts: number;
+  completed_attempts: number;
+  active_leases: number;
+  total_compute_sec: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  actual_spent_usd: number;
+  shadow_spent_usd: number;
+  zero_token_merges: number;
+  early_cutoff_hits: number;
+  attempts_by_tier?: Record<string, number>;
+  shadow_usd_by_tier?: Record<string, number>;
+  billing_mode: string;
+}
+
 export interface Graph {
   graph_id: string;
   title: string;
@@ -25,6 +41,10 @@ export interface Graph {
   paused: boolean;
   budget_usd?: number;
   spent_usd: number;
+  shadow_spent_usd?: number;
+  compute_sec?: number;
+  input_tokens?: number;
+  output_tokens?: number;
   created_at: number;
   updated_at: number;
 }
@@ -86,6 +106,10 @@ export interface DagNode {
   last_error?: FailureReport;
   ready_since?: number;
   spent_usd?: number;
+  shadow_spent_usd?: number;
+  compute_sec?: number;
+  input_tokens?: number;
+  output_tokens?: number;
   draining?: boolean;
 }
 
@@ -158,6 +182,7 @@ export interface GraphSnapshot {
   workers: Worker[];
   last_seq: number;
   critical_path: string[];
+  utilization?: UtilizationSummary;
 }
 
 export interface WSFrame {

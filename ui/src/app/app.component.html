@@ -51,13 +51,33 @@
     <div class="flex items-center gap-1.5 shrink-0">
       @if (api.snapshot(); as snap) {
         <button
-          class="px-2.5 py-1 rounded bg-slate-800/80 hover:bg-slate-800 border border-slate-700 text-xs font-mono text-slate-300 transition"
-          matTooltip="Click to edit Graph Title & Budget"
+          class="px-2.5 py-1 rounded bg-slate-800/80 hover:bg-slate-800 border border-slate-700 text-xs font-mono text-slate-300 transition flex items-center gap-1.5"
+          [matTooltip]="utilizationTooltip(snap)"
           (click)="openGraphSettingsModal()"
         >
-          Burn: <span class="text-emerald-300">${{ snap.graph.spent_usd.toFixed(4) }}</span>
-          @if (snap.graph.budget_usd) {
-            <span class="text-slate-500"> / ${{ snap.graph.budget_usd.toFixed(2) }}</span>
+          @if (snap.utilization; as u) {
+            @if (u.billing_mode === 'api') {
+              <span>Burn: <span class="text-emerald-300">${{ u.actual_spent_usd.toFixed(4) }}</span></span>
+              @if (snap.graph.budget_usd) {
+                <span class="text-slate-500">/ ${{ snap.graph.budget_usd.toFixed(2) }}</span>
+              }
+              <span class="text-slate-500">· {{ u.total_attempts }} runs · {{ formatDuration(u.total_compute_sec) }}</span>
+            } @else if (u.billing_mode === 'hybrid') {
+              <span class="text-cyan-300">Hybrid</span>
+              <span class="text-emerald-300">${{ u.actual_spent_usd.toFixed(4) }}</span>
+              <span class="text-amber-300">(~${{ u.shadow_spent_usd.toFixed(4) }} est)</span>
+              <span class="text-slate-400">· {{ u.total_attempts }} runs · {{ formatDuration(u.total_compute_sec) }}</span>
+            } @else {
+              <span class="text-cyan-300">Sub</span>
+              <span class="text-slate-300">· {{ u.total_attempts }} runs</span>
+              <span class="text-slate-400">· {{ formatDuration(u.total_compute_sec) }}</span>
+              <span class="text-amber-300">· ~${{ u.shadow_spent_usd.toFixed(4) }} est</span>
+            }
+          } @else {
+            <span>Burn: <span class="text-emerald-300">${{ snap.graph.spent_usd.toFixed(4) }}</span></span>
+            @if (snap.graph.budget_usd) {
+              <span class="text-slate-500">/ ${{ snap.graph.budget_usd.toFixed(2) }}</span>
+            }
           }
         </button>
         <button
@@ -159,12 +179,15 @@
           [edges]="flowEdges()"
           [background]="{ type: 'dots', gap: 20, color: '#1e293b', backgroundColor: '#020617' }"
           (connect)="onCanvasConnect($event)"
+          (onNodesChange.position)="onNodesPositionChange($event)"
         >
           <ng-template let-ctx nodeHtml>
             @if (ctx.node.data; as d) {
               <div
                 class="w-[268px] h-[118px] rounded-lg border p-2.5 flex flex-col justify-between cursor-pointer transition-all shadow-lg"
                 [ngClass]="nodeBorderClass(d)"
+                [class.ring-2]="selectedNodeId() === d.node.node_id"
+                [class.ring-cyan-400]="selectedNodeId() === d.node.node_id"
                 (click)="selectNode(d.node)"
               >
                 <handle position="left" type="target" />
@@ -244,9 +267,21 @@
       }
     </main>
 
-    <!-- INSPECTOR DRAWER -->
+    <!-- INSPECTOR DRAWER (RESIZABLE) -->
     @if (selectedNode(); as n) {
-      <aside class="w-[510px] shrink-0 border-l border-slate-800 bg-slate-900 flex flex-col min-h-0">
+      <aside
+        class="shrink-0 border-l border-slate-800 bg-slate-900 flex flex-col min-h-0 relative"
+        [style.width.px]="inspectorWidth()"
+      >
+        <!-- Left-edge drag resize handle -->
+        <div
+          class="absolute left-0 top-0 bottom-0 w-1.5 -ml-0.5 cursor-col-resize z-20 transition-colors"
+          [class.bg-cyan-400]="isResizingInspector()"
+          [class.hover:bg-cyan-500]="!isResizingInspector()"
+          matTooltip="Drag to resize Inspector panel"
+          (mousedown)="startResizeInspector($event)"
+        ></div>
+
         <!-- Drawer Header -->
         <div class="p-3 border-b border-slate-800 flex items-start justify-between gap-2">
           <div class="min-w-0">
@@ -261,6 +296,18 @@
               </span>
             </div>
             <div class="text-xs text-slate-400 mt-0.5 truncate">{{ n.contract['title'] }}</div>
+            <div class="flex flex-wrap items-center gap-2 mt-1 text-[10px] font-mono text-slate-400">
+              <span>{{ n.attempt }} {{ n.attempt === 1 ? 'run' : 'runs' }}</span>
+              <span>· {{ formatDuration(n.compute_sec) }}</span>
+              @if ((n.spent_usd ?? 0) > 0) {
+                <span class="text-emerald-300">· ${{ (n.spent_usd ?? 0).toFixed(4) }}</span>
+              } @else {
+                <span class="text-amber-300">· ~${{ (n.shadow_spent_usd ?? 0).toFixed(4) }} est</span>
+              }
+              @if ((n.input_tokens ?? 0) > 0 || (n.output_tokens ?? 0) > 0) {
+                <span class="text-slate-500">· {{ n.input_tokens ?? 0 }}in / {{ n.output_tokens ?? 0 }}out tok</span>
+              }
+            </div>
           </div>
           <button class="text-slate-400 hover:text-slate-100 text-sm px-1" (click)="closeInspector()">✕</button>
         </div>
@@ -1037,14 +1084,51 @@
     </div>
   }
 
-  <!-- GRAPH SETTINGS MODAL -->
+  <!-- GRAPH SETTINGS & UTILIZATION MODAL -->
   @if (showGraphSettingsModal()) {
     <div class="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
-      <div class="bg-slate-900 border border-slate-700 rounded-lg w-full max-w-md p-4 space-y-3 shadow-2xl">
+      <div class="bg-slate-900 border border-slate-700 rounded-lg w-full max-w-lg p-4 space-y-3 shadow-2xl">
         <div class="flex items-center justify-between">
-          <h3 class="text-sm font-semibold text-emerald-300">Graph Settings</h3>
+          <h3 class="text-sm font-semibold text-emerald-300">Graph Settings & Utilization</h3>
           <button class="text-slate-400 hover:text-white" (click)="showGraphSettingsModal.set(false)">✕</button>
         </div>
+
+        @if (api.snapshot()?.utilization; as u) {
+          <div class="p-3 rounded bg-slate-950 border border-slate-800 space-y-2 text-xs font-mono">
+            <div class="flex items-center justify-between">
+              <span class="text-slate-400 uppercase text-[10px]">Utilization Breakdown</span>
+              <span class="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200 text-[10px] uppercase">{{ u.billing_mode }}</span>
+            </div>
+            <div class="grid grid-cols-3 gap-2 text-[11px]">
+              <div class="p-1.5 rounded bg-slate-900 border border-slate-800">
+                <div class="text-slate-500 text-[10px]">Total Runs</div>
+                <div class="text-slate-100 font-semibold">{{ u.total_attempts }} ({{ u.active_leases }} active)</div>
+              </div>
+              <div class="p-1.5 rounded bg-slate-900 border border-slate-800">
+                <div class="text-slate-500 text-[10px]">Compute Time</div>
+                <div class="text-slate-100 font-semibold">{{ formatDuration(u.total_compute_sec) }}</div>
+              </div>
+              <div class="p-1.5 rounded bg-slate-900 border border-slate-800">
+                <div class="text-slate-500 text-[10px]">Actual / Shadow</div>
+                <div class="text-emerald-300 font-semibold">${{ u.actual_spent_usd.toFixed(4) }} / <span class="text-amber-300">~${{ u.shadow_spent_usd.toFixed(4) }}</span></div>
+              </div>
+            </div>
+            <div class="grid grid-cols-3 gap-2 text-[10px] text-slate-400">
+              @for (t of tiers; track t) {
+                <div class="px-2 py-1 rounded bg-slate-900 border border-slate-800 flex justify-between">
+                  <span [ngClass]="tierClass(t)" class="px-1 rounded">{{ t }}</span>
+                  <span>{{ u.attempts_by_tier?.[t] ?? 0 }} · ~${{ (u.shadow_usd_by_tier?.[t] ?? 0).toFixed(3) }}</span>
+                </div>
+              }
+            </div>
+            <div class="flex justify-between text-[10px] text-slate-400 pt-1 border-t border-slate-800">
+              <span>Zero-token merges: <strong class="text-emerald-300">{{ u.zero_token_merges }}</strong></span>
+              <span>Early Cutoff hits: <strong class="text-cyan-300">{{ u.early_cutoff_hits }}</strong></span>
+              <span>Tokens: {{ u.total_input_tokens }}in / {{ u.total_output_tokens }}out</span>
+            </div>
+          </div>
+        }
+
         <div class="space-y-2 text-xs">
           <div>
             <label class="block text-slate-400 mb-1">Graph Title</label>
