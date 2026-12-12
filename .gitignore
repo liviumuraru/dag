@@ -2,6 +2,10 @@
 /dag
 /bin/
 .dag/
+.dag/**
+dag-out/
+*.db-wal
+*.db-shm
 
 # UI build dependencies (dist/browser is built before go build; keep .gitkeep so go:embed compiles on fresh clones)
 ui/node_modules/
