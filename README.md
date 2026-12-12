@@ -148,3 +148,8 @@ node --test sdk/ts/tests/sdk.test.ts      # Run TypeScript SDK tests (AbortSigna
 python3 -m unittest sdk/py/tests/test_sdk.py  # Run Python SDK tests (asyncio.Event lease revocation)
 python3 benchmark/run_benchmark.py        # Run reproducible heterogeneous swarm benchmark
 ```
+
+## UI
+TODO: better docs here, update image
+<img width="1726" height="842" alt="image" src="https://github.com/user-attachments/assets/04b99102-8f32-4a3d-ac7f-9be4255585ce" />
+
