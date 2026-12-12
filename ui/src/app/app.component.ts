@@ -13,17 +13,16 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatTabsModule } from '@angular/material/tabs';
 import { MatTooltipModule } from '@angular/material/tooltip';
-import { Vflow, Node as FlowNode, Edge as FlowEdge, Connection } from 'ngx-vflow';
+import { Vflow, Node as FlowNode, Edge as FlowEdge, Connection, NodePositionChange } from 'ngx-vflow';
 import * as yaml from 'js-yaml';
 
 import { DagApiService } from './dag-api.service';
 import { LayoutService } from './layout.service';
-import { Artifact, DagEdge, DagNode, NodeKind, OnActivePolicy, Tier } from './models';
+import { Artifact, DagEdge, DagNode, GraphSnapshot, NodeKind, OnActivePolicy, Tier } from './models';
 
 export interface FlowNodeData {
   node: DagNode;
   isCritical: boolean;
-  isSelected: boolean;
   activeWorkerModel: string;
   activeWorkerId: string;
   activeLeaseClaimedAt: number;
@@ -198,19 +197,25 @@ export class AppComponent implements OnInit, OnDestroy {
   importRepoRoot = '';
   importPlanYaml = '';
 
+  // Resizable Inspector Drawer state
+  readonly inspectorWidth = signal<number>(510);
+  readonly isResizingInspector = signal<boolean>(false);
+  private resizeStartX = 0;
+  private resizeStartWidth = 510;
+
   private cachedPositions = new Map<string, { x: number; y: number }>();
   private lastTopologyKey = '';
 
   constructor() {
+    // Only react to snapshot updates; never read selectedNodeId() here so clicking a node never resets layout!
     effect(() => {
       const snap = this.api.snapshot();
-      const selectedId = this.selectedNodeId();
       if (!snap) {
         this.flowNodes.set([]);
         this.flowEdges.set([]);
         return;
       }
-      void this.syncCanvas(snap.nodes ?? [], snap.edges ?? [], selectedId);
+      void this.syncCanvas(snap.nodes ?? [], snap.edges ?? []);
     });
   }
 
@@ -219,10 +224,46 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.stopResizeListeners();
     this.api.disconnectStream();
   }
 
-  private async syncCanvas(nodes: DagNode[], edges: DagEdge[], selectedId: string | null): Promise<void> {
+  private readonly onWindowMouseMove = (evt: MouseEvent): void => {
+    if (!this.isResizingInspector()) return;
+    const delta = this.resizeStartX - evt.clientX;
+    const next = Math.min(960, Math.max(360, this.resizeStartWidth + delta));
+    this.inspectorWidth.set(next);
+  };
+
+  private readonly onWindowMouseUp = (): void => {
+    if (!this.isResizingInspector()) return;
+    this.isResizingInspector.set(false);
+    this.stopResizeListeners();
+  };
+
+  private stopResizeListeners(): void {
+    window.removeEventListener('mousemove', this.onWindowMouseMove);
+    window.removeEventListener('mouseup', this.onWindowMouseUp);
+  }
+
+  startResizeInspector(evt: MouseEvent): void {
+    evt.preventDefault();
+    this.isResizingInspector.set(true);
+    this.resizeStartX = evt.clientX;
+    this.resizeStartWidth = this.inspectorWidth();
+    window.addEventListener('mousemove', this.onWindowMouseMove);
+    window.addEventListener('mouseup', this.onWindowMouseUp);
+  }
+
+  onNodesPositionChange(changes: NodePositionChange[]): void {
+    for (const ch of changes) {
+      if (ch.point) {
+        this.cachedPositions.set(ch.id, { x: ch.point.x, y: ch.point.y });
+      }
+    }
+  }
+
+  private async syncCanvas(nodes: DagNode[], edges: DagEdge[]): Promise<void> {
     const topoKey =
       nodes.map((n) => n.node_id).sort().join(',') +
       '|' +
@@ -250,7 +291,6 @@ export class AppComponent implements OnInit, OnDestroy {
         data: {
           node: n,
           isCritical: cpSet.has(n.node_id),
-          isSelected: n.node_id === selectedId,
           activeWorkerId: lease?.worker_id ?? '',
           activeWorkerModel: worker?.model ?? lease?.worker_id ?? '',
           activeLeaseClaimedAt: lease?.claimed_at ?? 0,
@@ -307,7 +347,7 @@ export class AppComponent implements OnInit, OnDestroy {
     const snap = this.api.snapshot();
     if (!snap) return;
     this.lastTopologyKey = '';
-    await this.syncCanvas(snap.nodes ?? [], snap.edges ?? [], this.selectedNodeId());
+    await this.syncCanvas(snap.nodes ?? [], snap.edges ?? []);
   }
 
   // --- Draft <-> Contract Mapping ---
@@ -1006,6 +1046,39 @@ export class AppComponent implements OnInit, OnDestroy {
 
   // --- Formatting & Style Helpers ---
 
+  formatDuration(sec: number | undefined): string {
+    const s = Math.max(0, Math.floor(sec ?? 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    if (m < 60) return `${m}m ${String(rem).padStart(2, '0')}s`;
+    const h = Math.floor(m / 60);
+    return `${h}h ${m % 60}m`;
+  }
+
+  utilizationTooltip(snap: GraphSnapshot): string {
+    const u = snap.utilization;
+    if (!u) {
+      return `Actual spend: $${snap.graph.spent_usd.toFixed(4)} · Click for Graph Settings`;
+    }
+    const tiers = ['fast', 'standard', 'frontier']
+      .filter((t) => (u.attempts_by_tier?.[t] ?? 0) > 0 || (u.shadow_usd_by_tier?.[t] ?? 0) > 0)
+      .map((t) => `${t}: ${u.attempts_by_tier?.[t] ?? 0} (~$${(u.shadow_usd_by_tier?.[t] ?? 0).toFixed(3)})`)
+      .join(', ');
+    const parts = [
+      `Mode: ${u.billing_mode}`,
+      `Runs: ${u.total_attempts} (${u.completed_attempts}/${snap.nodes.length} done)`,
+      `Compute: ${this.formatDuration(u.total_compute_sec)}`,
+      `Actual: $${u.actual_spent_usd.toFixed(4)} | Shadow est: ~$${u.shadow_spent_usd.toFixed(4)}`,
+    ];
+    if (tiers) parts.push(`By tier: ${tiers}`);
+    if (u.zero_token_merges > 0 || u.early_cutoff_hits > 0) {
+      parts.push(`Saved: ${u.zero_token_merges} zero-token merges, ${u.early_cutoff_hits} early cutoffs`);
+    }
+    parts.push('Click to edit Graph Settings & see breakdown');
+    return parts.join(' · ');
+  }
+
   formatElapsed(claimedAt: number): string {
     if (!claimedAt) return '';
     const diff = Math.max(0, this.api.nowUnix() - claimedAt);
@@ -1072,7 +1145,6 @@ export class AppComponent implements OnInit, OnDestroy {
     else classes.push('border-slate-700 bg-slate-900/95');
 
     if (d.isCritical) classes.push('critical-ring');
-    if (d.isSelected) classes.push('ring-2 ring-cyan-400');
     return classes.join(' ');
   }
 
