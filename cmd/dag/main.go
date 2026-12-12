@@ -214,6 +214,8 @@ func cmdServe(gf *globalFlags) *cobra.Command {
 	var addr string
 	var uiEnabled bool
 	var reapInterval time.Duration
+	defaults := model.DefaultTierShadowRates()
+	var shadowFast, shadowStandard, shadowFrontier float64
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Start the local dag HTTP/WebSocket daemon and embedded live UI",
@@ -227,6 +229,11 @@ func cmdServe(gf *globalFlags) *cobra.Command {
 			}
 			defer rc.Close()
 
+			rc.router.ShadowRates = model.TierShadowRates{
+				FastUSDPerRun:     shadowFast,
+				StandardUSDPerRun: shadowStandard,
+				FrontierUSDPerRun: shadowFrontier,
+			}
 			rc.router.StartReaper(ctx, reapInterval)
 
 			// Write .dag/daemon.json for zero-config CLI/MCP discovery
@@ -247,6 +254,9 @@ func cmdServe(gf *globalFlags) *cobra.Command {
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:7474", "Listen address")
 	cmd.Flags().BoolVar(&uiEnabled, "ui", true, "Serve embedded live Angular UI")
 	cmd.Flags().DurationVar(&reapInterval, "reap-interval", 5*time.Second, "Lease expiration reaper interval")
+	cmd.Flags().Float64Var(&shadowFast, "shadow-fast", defaults.FastUSDPerRun, "Estimated shadow USD per fast-tier subscription run")
+	cmd.Flags().Float64Var(&shadowStandard, "shadow-standard", defaults.StandardUSDPerRun, "Estimated shadow USD per standard-tier subscription run")
+	cmd.Flags().Float64Var(&shadowFrontier, "shadow-frontier", defaults.FrontierUSDPerRun, "Estimated shadow USD per frontier-tier subscription run")
 	return cmd
 }
 
@@ -380,6 +390,10 @@ func cmdStatus(gf *globalFlags) *cobra.Command {
 			printOutput(gf, snap, func() {
 				fmt.Printf("Graph: %s (%s) | v%d | paused=%v | spent=$%.4f\n",
 					snap.Graph.GraphID, snap.Graph.Title, snap.Graph.Version, snap.Graph.Paused, snap.Graph.SpentUSD)
+				if u := snap.Utilization; u != nil {
+					fmt.Printf("Utilization: mode=%s | runs=%d | compute=%ds | actual=$%.4f | shadow=~$%.4f | zero_token_merges=%d | early_cutoff=%d\n",
+						u.BillingMode, u.TotalAttempts, u.TotalComputeSec, u.ActualSpentUSD, u.ShadowSpentUSD, u.ZeroTokenMerges, u.EarlyCutoffHits)
+				}
 				if len(snap.CriticalPath) > 0 {
 					fmt.Printf("Critical path: %s\n", strings.Join(snap.CriticalPath, " -> "))
 				}
