@@ -28,16 +28,20 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_graph_seq ON events(graph_id, seq);
 
 CREATE TABLE IF NOT EXISTS graphs (
-    graph_id       TEXT PRIMARY KEY,
-    title          TEXT NOT NULL,
-    repo_root      TEXT NOT NULL DEFAULT '',
-    base_commit    TEXT NOT NULL DEFAULT '',
-    version        INTEGER NOT NULL DEFAULT 1,
-    paused         INTEGER NOT NULL DEFAULT 0,
-    budget_usd     REAL,
-    spent_usd      REAL NOT NULL DEFAULT 0,
-    created_at     INTEGER NOT NULL,
-    updated_at     INTEGER NOT NULL
+    graph_id         TEXT PRIMARY KEY,
+    title            TEXT NOT NULL,
+    repo_root        TEXT NOT NULL DEFAULT '',
+    base_commit      TEXT NOT NULL DEFAULT '',
+    version          INTEGER NOT NULL DEFAULT 1,
+    paused           INTEGER NOT NULL DEFAULT 0,
+    budget_usd       REAL,
+    spent_usd        REAL NOT NULL DEFAULT 0,
+    shadow_spent_usd REAL NOT NULL DEFAULT 0,
+    compute_sec      INTEGER NOT NULL DEFAULT 0,
+    input_tokens     INTEGER NOT NULL DEFAULT 0,
+    output_tokens    INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS nodes (
@@ -59,6 +63,10 @@ CREATE TABLE IF NOT EXISTS nodes (
     last_error_json        TEXT NOT NULL DEFAULT '',
     ready_since            INTEGER NOT NULL DEFAULT 0,
     spent_usd              REAL NOT NULL DEFAULT 0,
+    shadow_spent_usd       REAL NOT NULL DEFAULT 0,
+    compute_sec            INTEGER NOT NULL DEFAULT 0,
+    input_tokens           INTEGER NOT NULL DEFAULT 0,
+    output_tokens          INTEGER NOT NULL DEFAULT 0,
     draining               INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (graph_id, node_id),
     FOREIGN KEY (graph_id) REFERENCES graphs(graph_id) ON DELETE CASCADE
@@ -157,6 +165,10 @@ func OpenSQLite(dbPath string) (*SQLiteStore, error) {
 		_ = writer.Close()
 		return nil, fmt.Errorf("migrate sqlite schema: %w", err)
 	}
+	if err := migrateSQLiteColumns(writer); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("migrate sqlite columns: %w", err)
+	}
 
 	reader, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -172,6 +184,73 @@ func OpenSQLite(dbPath string) (*SQLiteStore, error) {
 		reader: reader,
 		dbPath: dbPath,
 	}, nil
+}
+
+type columnMigration struct {
+	table      string
+	column     string
+	definition string
+}
+
+var utilizationColumnMigrations = []columnMigration{
+	{table: "graphs", column: "shadow_spent_usd", definition: "REAL NOT NULL DEFAULT 0"},
+	{table: "graphs", column: "compute_sec", definition: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "graphs", column: "input_tokens", definition: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "graphs", column: "output_tokens", definition: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "nodes", column: "shadow_spent_usd", definition: "REAL NOT NULL DEFAULT 0"},
+	{table: "nodes", column: "compute_sec", definition: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "nodes", column: "input_tokens", definition: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "nodes", column: "output_tokens", definition: "INTEGER NOT NULL DEFAULT 0"},
+}
+
+// migrateSQLiteColumns idempotently adds newer columns to pre-existing SQLite databases.
+func migrateSQLiteColumns(db *sql.DB) error {
+	tableCols := make(map[string]map[string]bool)
+	for _, m := range utilizationColumnMigrations {
+		cols, ok := tableCols[m.table]
+		if !ok {
+			var err error
+			cols, err = listTableColumns(db, m.table)
+			if err != nil {
+				return err
+			}
+			tableCols[m.table] = cols
+		}
+		if cols[m.column] {
+			continue
+		}
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", m.table, m.column, m.definition)
+		if _, err := db.Exec(stmt); err != nil {
+			return fmt.Errorf("alter %s add column %s: %w", m.table, m.column, err)
+		}
+		cols[m.column] = true
+	}
+	return nil
+}
+
+func listTableColumns(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return nil, fmt.Errorf("pragma table_info(%s): %w", table, err)
+	}
+	defer rows.Close()
+
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dfltValue sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return nil, fmt.Errorf("scan table_info(%s): %w", table, err)
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate table_info(%s): %w", table, err)
+	}
+	return cols, nil
 }
 
 func (s *SQLiteStore) Close() error {
@@ -242,25 +321,34 @@ func boolToInt(b bool) int {
 
 func (t *sqliteTx) CreateGraph(ctx context.Context, g model.Graph) error {
 	_, err := t.q.ExecContext(ctx, `
-		INSERT INTO graphs (graph_id, title, repo_root, base_commit, version, paused, budget_usd, spent_usd, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		g.GraphID, g.Title, g.RepoRoot, g.BaseCommit, g.Version, boolToInt(g.Paused), g.BudgetUSD, g.SpentUSD, g.CreatedAt, g.UpdatedAt,
+		INSERT INTO graphs (
+			graph_id, title, repo_root, base_commit, version, paused, budget_usd,
+			spent_usd, shadow_spent_usd, compute_sec, input_tokens, output_tokens,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		g.GraphID, g.Title, g.RepoRoot, g.BaseCommit, g.Version, boolToInt(g.Paused), g.BudgetUSD,
+		g.SpentUSD, g.ShadowSpentUSD, g.ComputeSec, g.InputTokens, g.OutputTokens,
+		g.CreatedAt, g.UpdatedAt,
 	)
 	return err
 }
 
 func (t *sqliteTx) UpdateGraph(ctx context.Context, g model.Graph) error {
 	_, err := t.q.ExecContext(ctx, `
-		UPDATE graphs SET title=?, repo_root=?, base_commit=?, version=?, paused=?, budget_usd=?, spent_usd=?, updated_at=?
+		UPDATE graphs SET title=?, repo_root=?, base_commit=?, version=?, paused=?, budget_usd=?,
+			spent_usd=?, shadow_spent_usd=?, compute_sec=?, input_tokens=?, output_tokens=?, updated_at=?
 		WHERE graph_id=?`,
-		g.Title, g.RepoRoot, g.BaseCommit, g.Version, boolToInt(g.Paused), g.BudgetUSD, g.SpentUSD, g.UpdatedAt, g.GraphID,
+		g.Title, g.RepoRoot, g.BaseCommit, g.Version, boolToInt(g.Paused), g.BudgetUSD,
+		g.SpentUSD, g.ShadowSpentUSD, g.ComputeSec, g.InputTokens, g.OutputTokens, g.UpdatedAt, g.GraphID,
 	)
 	return err
 }
 
 func (t *sqliteTx) GetGraph(ctx context.Context, graphID string) (*model.Graph, error) {
 	row := t.q.QueryRowContext(ctx, `
-		SELECT graph_id, title, repo_root, base_commit, version, paused, budget_usd, spent_usd, created_at, updated_at
+		SELECT graph_id, title, repo_root, base_commit, version, paused, budget_usd,
+			   spent_usd, shadow_spent_usd, compute_sec, input_tokens, output_tokens,
+			   created_at, updated_at
 		FROM graphs WHERE graph_id=?`, graphID)
 	g, err := scanGraph(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -274,7 +362,9 @@ func (t *sqliteTx) GetGraph(ctx context.Context, graphID string) (*model.Graph, 
 
 func (t *sqliteTx) ListGraphs(ctx context.Context) ([]model.Graph, error) {
 	rows, err := t.q.QueryContext(ctx, `
-		SELECT graph_id, title, repo_root, base_commit, version, paused, budget_usd, spent_usd, created_at, updated_at
+		SELECT graph_id, title, repo_root, base_commit, version, paused, budget_usd,
+			   spent_usd, shadow_spent_usd, compute_sec, input_tokens, output_tokens,
+			   created_at, updated_at
 		FROM graphs ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
@@ -299,7 +389,11 @@ func scanGraph(s scanner) (model.Graph, error) {
 	var g model.Graph
 	var paused int
 	var budget sql.NullFloat64
-	err := s.Scan(&g.GraphID, &g.Title, &g.RepoRoot, &g.BaseCommit, &g.Version, &paused, &budget, &g.SpentUSD, &g.CreatedAt, &g.UpdatedAt)
+	err := s.Scan(
+		&g.GraphID, &g.Title, &g.RepoRoot, &g.BaseCommit, &g.Version, &paused, &budget,
+		&g.SpentUSD, &g.ShadowSpentUSD, &g.ComputeSec, &g.InputTokens, &g.OutputTokens,
+		&g.CreatedAt, &g.UpdatedAt,
+	)
 	if err != nil {
 		return g, err
 	}
@@ -329,8 +423,8 @@ func (t *sqliteTx) UpsertNode(ctx context.Context, n model.Node) error {
 			graph_id, node_id, kind, state, paused, priority, critical_path_weight,
 			contract_json, spec_hash, last_verified_in_hash, attempt, fencing_token,
 			effective_min_tier, last_executor_id, last_executor_model, last_error_json,
-			ready_since, spent_usd, draining
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ready_since, spent_usd, shadow_spent_usd, compute_sec, input_tokens, output_tokens, draining
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(graph_id, node_id) DO UPDATE SET
 			kind=excluded.kind,
 			state=excluded.state,
@@ -348,11 +442,15 @@ func (t *sqliteTx) UpsertNode(ctx context.Context, n model.Node) error {
 			last_error_json=excluded.last_error_json,
 			ready_since=excluded.ready_since,
 			spent_usd=excluded.spent_usd,
+			shadow_spent_usd=excluded.shadow_spent_usd,
+			compute_sec=excluded.compute_sec,
+			input_tokens=excluded.input_tokens,
+			output_tokens=excluded.output_tokens,
 			draining=excluded.draining`,
 		n.GraphID, n.NodeID, string(n.Kind), string(n.State), boolToInt(n.Paused), n.Priority,
 		n.CriticalPathWeight, string(contractBytes), n.SpecHash, n.LastVerifiedInHash, n.Attempt,
 		n.FencingToken, string(n.EffectiveMinTier), n.LastExecutorID, n.LastExecutorModel, errJSON,
-		n.ReadySince, n.SpentUSD, boolToInt(n.Draining),
+		n.ReadySince, n.SpentUSD, n.ShadowSpentUSD, n.ComputeSec, n.InputTokens, n.OutputTokens, boolToInt(n.Draining),
 	)
 	return err
 }
@@ -367,7 +465,7 @@ func (t *sqliteTx) GetNode(ctx context.Context, graphID, nodeID string) (*model.
 		SELECT graph_id, node_id, kind, state, paused, priority, critical_path_weight,
 			   contract_json, spec_hash, last_verified_in_hash, attempt, fencing_token,
 			   effective_min_tier, last_executor_id, last_executor_model, last_error_json,
-			   ready_since, spent_usd, draining
+			   ready_since, spent_usd, shadow_spent_usd, compute_sec, input_tokens, output_tokens, draining
 		FROM nodes WHERE graph_id=? AND node_id=?`, graphID, nodeID)
 	n, err := scanNode(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -384,7 +482,7 @@ func (t *sqliteTx) ListNodes(ctx context.Context, graphID string) ([]model.Node,
 		SELECT graph_id, node_id, kind, state, paused, priority, critical_path_weight,
 			   contract_json, spec_hash, last_verified_in_hash, attempt, fencing_token,
 			   effective_min_tier, last_executor_id, last_executor_model, last_error_json,
-			   ready_since, spent_usd, draining
+			   ready_since, spent_usd, shadow_spent_usd, compute_sec, input_tokens, output_tokens, draining
 		FROM nodes WHERE graph_id=? ORDER BY node_id ASC`, graphID)
 	if err != nil {
 		return nil, err
@@ -409,7 +507,7 @@ func scanNode(s scanner) (model.Node, error) {
 		&n.GraphID, &n.NodeID, &kind, &state, &paused, &n.Priority, &n.CriticalPathWeight,
 		&contractJSON, &n.SpecHash, &n.LastVerifiedInHash, &n.Attempt, &n.FencingToken,
 		&tier, &n.LastExecutorID, &n.LastExecutorModel, &errJSON,
-		&n.ReadySince, &n.SpentUSD, &draining,
+		&n.ReadySince, &n.SpentUSD, &n.ShadowSpentUSD, &n.ComputeSec, &n.InputTokens, &n.OutputTokens, &draining,
 	)
 	if err != nil {
 		return n, err
