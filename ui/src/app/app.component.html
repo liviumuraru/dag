@@ -1,0 +1,1131 @@
+<div class="h-screen w-screen flex flex-col bg-slate-950 text-slate-100 select-none">
+  <!-- TOP LIVE SURGERY TOOLBAR -->
+  <header class="h-14 shrink-0 border-b border-slate-800 bg-slate-900/90 px-4 flex items-center justify-between gap-2 overflow-x-auto">
+    <div class="flex items-center gap-2.5 shrink-0">
+      <div class="flex items-center gap-2">
+        <span class="inline-flex h-7 w-7 items-center justify-center rounded-md bg-gradient-to-br from-cyan-500 to-indigo-600 font-mono text-xs font-bold text-white shadow">
+          DAG
+        </span>
+        <span class="font-semibold tracking-tight text-sm text-slate-100">Swarm Control Plane</span>
+      </div>
+
+      <!-- Graph Switcher -->
+      <select
+        class="bg-slate-800 border border-slate-700 rounded px-2.5 py-1 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500 max-w-[220px]"
+        [ngModel]="api.selectedGraphId()"
+        (ngModelChange)="api.selectGraph($event)"
+      >
+        @if (api.graphs().length === 0) {
+          <option value="">No graphs yet</option>
+        }
+        @for (g of api.graphs(); track g.graph_id) {
+          <option [value]="g.graph_id">{{ g.graph_id }} — {{ g.title }}</option>
+        }
+      </select>
+
+      @if (api.snapshot(); as snap) {
+        <span
+          class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-xs text-cyan-300"
+          matTooltip="Graph OCC version (prevents conflicting concurrent edits)"
+        >
+          v{{ snap.graph.version }}
+        </span>
+        <span
+          class="flex items-center gap-1.5 text-xs font-mono"
+          [class.text-emerald-400]="api.connected()"
+          [class.text-rose-400]="!api.connected()"
+          matTooltip="Real-time WebSocket event stream status"
+        >
+          <span class="h-2 w-2 rounded-full" [class.bg-emerald-400]="api.connected()" [class.bg-rose-400]="!api.connected()"></span>
+          {{ api.connected() ? 'LIVE WS' : 'RECONNECTING' }}
+        </span>
+        @if (snap.graph.paused) {
+          <span class="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-mono">
+            PAUSED
+          </span>
+        }
+      }
+    </div>
+
+    <!-- Live Surgery Controls -->
+    <div class="flex items-center gap-1.5 shrink-0">
+      @if (api.snapshot(); as snap) {
+        <button
+          class="px-2.5 py-1 rounded bg-slate-800/80 hover:bg-slate-800 border border-slate-700 text-xs font-mono text-slate-300 transition"
+          matTooltip="Click to edit Graph Title & Budget"
+          (click)="openGraphSettingsModal()"
+        >
+          Burn: <span class="text-emerald-300">${{ snap.graph.spent_usd.toFixed(4) }}</span>
+          @if (snap.graph.budget_usd) {
+            <span class="text-slate-500"> / ${{ snap.graph.budget_usd.toFixed(2) }}</span>
+          }
+        </button>
+        <button
+          class="px-2.5 py-1 rounded text-xs font-medium border border-slate-700 bg-slate-800 hover:bg-slate-700 transition"
+          (click)="toggleGraphPause()"
+        >
+          {{ snap.graph.paused ? 'Resume' : 'Pause' }}
+        </button>
+        <button
+          class="px-2.5 py-1 rounded text-xs font-medium border border-cyan-600/50 bg-cyan-600/20 text-cyan-200 hover:bg-cyan-600/30 transition"
+          (click)="openAddNodeModal()"
+        >
+          + Node
+        </button>
+        <button
+          class="px-2.5 py-1 rounded text-xs font-medium border border-indigo-500/50 bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 transition"
+          matTooltip="Add edge (or drag from any node's right handle to another node's left handle)"
+          (click)="openAddEdgeModal()"
+        >
+          + Edge
+        </button>
+        <button
+          class="px-2.5 py-1 rounded text-xs font-medium border border-violet-500/50 bg-violet-500/20 text-violet-200 hover:bg-violet-500/30 transition"
+          matTooltip="Convex-checked merge of 2+ nodes into one"
+          (click)="openMergeModal()"
+        >
+          Merge
+        </button>
+        @if (snap.graph.repo_root) {
+          <button
+            class="px-2.5 py-1 rounded text-xs font-medium border border-emerald-600/50 bg-emerald-600/20 text-emerald-200 hover:bg-emerald-600/30 transition"
+            matTooltip="Fast-forward / merge verified refs/heads/dag-out branch into repo HEAD"
+            (click)="api.gitApply()"
+          >
+            Git Apply
+          </button>
+        }
+        <button
+          class="px-2 py-1 rounded text-xs font-medium border border-slate-700 bg-slate-800 hover:bg-slate-700 transition"
+          (click)="relayout()"
+        >
+          Layout
+        </button>
+      }
+      <button
+        class="px-2.5 py-1 rounded text-xs font-medium border border-slate-700 bg-slate-800 hover:bg-slate-700 transition"
+        matTooltip="Import or paste a YAML plan to create/update a graph"
+        (click)="openImportPlanModal()"
+      >
+        Import Plan
+      </button>
+      <button
+        class="px-2 py-1 rounded text-xs font-mono font-bold border border-slate-700 bg-slate-800 hover:bg-slate-700 text-cyan-300 transition"
+        matTooltip="Legend: node statuses & abbreviations"
+        (click)="showLegendModal.set(true)"
+      >
+        ?
+      </button>
+    </div>
+  </header>
+
+  <!-- Toast Banner -->
+  @if (api.errorMessage() || api.statusMessage()) {
+    <div
+      class="px-4 py-1.5 text-xs font-mono flex items-center justify-between border-b"
+      [class.bg-rose-950]="!!api.errorMessage()"
+      [class.border-rose-800]="!!api.errorMessage()"
+      [class.text-rose-200]="!!api.errorMessage()"
+      [class.bg-emerald-950]="!api.errorMessage() && !!api.statusMessage()"
+      [class.border-emerald-800]="!api.errorMessage() && !!api.statusMessage()"
+      [class.text-emerald-200]="!api.errorMessage() && !!api.statusMessage()"
+    >
+      <span>{{ api.errorMessage() || api.statusMessage() }}</span>
+      <button class="underline opacity-75 hover:opacity-100" (click)="api.errorMessage.set(''); api.statusMessage.set('')">
+        dismiss
+      </button>
+    </div>
+  }
+
+  <!-- MAIN BODY: LIVE DAG CANVAS + INSPECTOR DRAWER -->
+  <div class="flex-1 flex min-h-0 relative overflow-hidden">
+    <!-- Live DAG Canvas -->
+    <main class="flex-1 relative min-w-0 bg-slate-950">
+      @if (flowNodes().length === 0) {
+        <div class="h-full flex flex-col items-center justify-center text-slate-500 gap-3">
+          <div class="text-sm font-medium text-slate-300">No active DAG loaded</div>
+          <div class="text-xs font-mono">Use an orchestrator agent (`dag plan apply`) or import a plan directly:</div>
+          <button
+            class="px-3.5 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white"
+            (click)="openImportPlanModal()"
+          >
+            Import / Create Plan
+          </button>
+        </div>
+      } @else {
+        <vflow
+          view="auto"
+          [nodes]="flowNodes()"
+          [edges]="flowEdges()"
+          [background]="{ type: 'dots', gap: 20, color: '#1e293b', backgroundColor: '#020617' }"
+          (connect)="onCanvasConnect($event)"
+        >
+          <ng-template let-ctx nodeHtml>
+            @if (ctx.node.data; as d) {
+              <div
+                class="w-[268px] h-[118px] rounded-lg border p-2.5 flex flex-col justify-between cursor-pointer transition-all shadow-lg"
+                [ngClass]="nodeBorderClass(d)"
+                (click)="selectNode(d.node)"
+              >
+                <handle position="left" type="target" />
+                <handle position="right" type="source" />
+
+                <!-- Row 1: State + Kind + Critical Path -->
+                <div class="flex items-center justify-between gap-1">
+                  <span
+                    class="px-1.5 py-0.5 rounded border text-[10px] font-mono font-semibold uppercase"
+                    [ngClass]="stateBadgeClass(d.node.state)"
+                    [matTooltip]="stateTooltip(d.node.state)"
+                  >
+                    {{ d.node.state }}
+                  </span>
+                  <div class="flex items-center gap-1">
+                    @if (d.isCritical) {
+                      <span
+                        class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-mono font-bold"
+                        matTooltip="Critical Path weight (longest bottleneck chain)"
+                      >
+                        CP {{ d.node.critical_path_weight.toFixed(1) }}
+                      </span>
+                    }
+                    <span
+                      class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-mono"
+                      [matTooltip]="'Node kind: ' + d.node.kind"
+                    >
+                      {{ d.node.kind }}
+                    </span>
+                  </div>
+                </div>
+
+                <!-- Row 2: Node ID & Title -->
+                <div class="min-w-0">
+                  <div class="font-mono text-xs font-semibold text-slate-100 truncate">
+                    {{ d.node.node_id }}
+                  </div>
+                  <div class="text-[11px] text-slate-400 truncate">
+                    {{ d.node.contract['title'] || d.node.contract['goal'] }}
+                  </div>
+                </div>
+
+                <!-- Row 3: Tier, Attempt, Active Worker & Elapsed Timer -->
+                <div class="flex items-center justify-between gap-1 text-[10px] font-mono">
+                  <div class="flex items-center gap-1">
+                    <span
+                      class="px-1.5 py-0.5 rounded"
+                      [ngClass]="tierClass(d.node.effective_min_tier)"
+                      [matTooltip]="'Minimum model tier required: ' + d.node.effective_min_tier"
+                    >
+                      {{ d.node.effective_min_tier }}
+                    </span>
+                    <span class="text-slate-400" [matTooltip]="'Executor attempt count: ' + d.node.attempt">
+                      a{{ d.node.attempt }}
+                    </span>
+                    @if (d.node.paused) {
+                      <span class="text-amber-300" matTooltip="Paused — workers will not claim this node">⏸</span>
+                    }
+                  </div>
+                  @if (d.activeWorkerModel) {
+                    <span
+                      class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-200 truncate max-w-[130px]"
+                      matTooltip="Active worker model and lease elapsed time"
+                    >
+                      {{ d.activeWorkerModel }} · {{ formatElapsed(d.activeLeaseClaimedAt) }}
+                    </span>
+                  } @else if (d.node.last_executor_model) {
+                    <span class="text-slate-500 truncate max-w-[120px]" matTooltip="Last executor model">
+                      {{ d.node.last_executor_model }}
+                    </span>
+                  }
+                </div>
+              </div>
+            }
+          </ng-template>
+        </vflow>
+      }
+    </main>
+
+    <!-- INSPECTOR DRAWER -->
+    @if (selectedNode(); as n) {
+      <aside class="w-[510px] shrink-0 border-l border-slate-800 bg-slate-900 flex flex-col min-h-0">
+        <!-- Drawer Header -->
+        <div class="p-3 border-b border-slate-800 flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <span class="font-mono text-sm font-semibold text-slate-100 truncate">{{ n.node_id }}</span>
+              <span
+                class="px-1.5 py-0.5 rounded border text-[10px] font-mono"
+                [ngClass]="stateBadgeClass(n.state)"
+                [matTooltip]="stateTooltip(n.state)"
+              >
+                {{ n.state }}
+              </span>
+            </div>
+            <div class="text-xs text-slate-400 mt-0.5 truncate">{{ n.contract['title'] }}</div>
+          </div>
+          <button class="text-slate-400 hover:text-slate-100 text-sm px-1" (click)="closeInspector()">✕</button>
+        </div>
+
+        <!-- Node Surgery Actions -->
+        <div class="p-2.5 border-b border-slate-800 bg-slate-900/70 flex flex-wrap gap-1.5">
+          <button class="px-2 py-1 rounded text-[11px] font-mono bg-slate-800 hover:bg-slate-700 border border-slate-700" (click)="toggleNodePause(n)">
+            {{ n.paused ? 'Resume' : 'Pause' }}
+          </button>
+          <button class="px-2 py-1 rounded text-[11px] font-mono bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40" (click)="forceInvalidate(n)">
+            Force STALE
+          </button>
+          <button class="px-2 py-1 rounded text-[11px] font-mono bg-fuchsia-500/20 hover:bg-fuchsia-500/30 text-fuchsia-200 border border-fuchsia-500/40" (click)="escalateTier(n)">
+            Escalate Tier
+          </button>
+          <button class="px-2 py-1 rounded text-[11px] font-mono bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/40" (click)="openSplitModal(n)">
+            Split Node
+          </button>
+          <button class="px-2 py-1 rounded text-[11px] font-mono bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700" (click)="cancelNode(n)">
+            Cancel
+          </button>
+          <button class="px-2 py-1 rounded text-[11px] font-mono bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/40 ml-auto" (click)="deleteNode(n)">
+            Delete
+          </button>
+        </div>
+
+        <!-- Human Gate Banner when AWAITING_HUMAN -->
+        @if (n.state === 'AWAITING_HUMAN') {
+          <div class="p-3 bg-amber-950/60 border-b border-amber-700/50 space-y-2">
+            <div class="text-xs font-semibold text-amber-200">
+              Human Approval Required
+              @if (n.contract['verification']?.['human_gate']?.['prompt']) {
+                <span class="font-normal text-amber-100/80"> — {{ n.contract['verification']['human_gate']['prompt'] }}</span>
+              }
+            </div>
+            <div class="flex gap-2">
+              <button class="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white" (click)="approveGate(n)">
+                Approve Gate
+              </button>
+              <input
+                class="flex-1 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-100"
+                placeholder="Rejection reason..."
+                [(ngModel)]="rejectReason"
+              />
+              <button class="px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 text-xs font-medium text-white" (click)="rejectGate(n)">
+                Reject
+              </button>
+            </div>
+          </div>
+        }
+
+        <!-- Tabs: Contract Editor | Artifacts & Diff | Verification -->
+        <mat-tab-group class="flex-1 min-h-0" animationDuration="0ms">
+          <mat-tab label="Edit Node">
+            <div class="p-3 flex flex-col gap-2.5 h-full overflow-y-auto max-h-[calc(100vh-235px)] select-text">
+              <!-- Save bar + Form/YAML toggle -->
+              <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-800 sticky top-0 bg-slate-900 z-10">
+                <div class="inline-flex rounded bg-slate-800 p-0.5 text-[11px] font-mono">
+                  <button
+                    class="px-2 py-0.5 rounded transition"
+                    [class.bg-cyan-600]="editorMode() === 'form'"
+                    [class.text-white]="editorMode() === 'form'"
+                    [class.text-slate-400]="editorMode() !== 'form'"
+                    (click)="switchEditorMode('form')"
+                  >
+                    Form
+                  </button>
+                  <button
+                    class="px-2 py-0.5 rounded transition"
+                    [class.bg-cyan-600]="editorMode() === 'yaml'"
+                    [class.text-white]="editorMode() === 'yaml'"
+                    [class.text-slate-400]="editorMode() !== 'yaml'"
+                    (click)="switchEditorMode('yaml')"
+                  >
+                    YAML
+                  </button>
+                </div>
+
+                <div class="flex items-center gap-1.5">
+                  <select
+                    class="bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-[11px] font-mono text-slate-200"
+                    matTooltip="Policy if this node (or a descendant) is currently RUNNING"
+                    [(ngModel)]="onActivePolicy"
+                  >
+                    <option value="PREEMPT">PREEMPT</option>
+                    <option value="DRAIN_THEN_RECONCILE">DRAIN_THEN_RECONCILE</option>
+                    <option value="REJECT">REJECT</option>
+                  </select>
+                  <button
+                    class="px-3 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white"
+                    (click)="saveContract()"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+
+              @if (editorMode() === 'form' && draft) {
+                <!-- 1. Identity & Routing -->
+                <div class="space-y-2">
+                  <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Identity & Routing</div>
+                  <div>
+                    <label class="block text-[11px] text-slate-400 mb-0.5">Title</label>
+                    <input class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs" [(ngModel)]="draft.title" />
+                  </div>
+                  <div>
+                    <label class="block text-[11px] text-slate-400 mb-0.5">Goal / Instructions</label>
+                    <textarea class="w-full h-16 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs" [(ngModel)]="draft.goal"></textarea>
+                  </div>
+
+                  <div class="grid grid-cols-3 gap-2">
+                    <div>
+                      <label class="block text-[11px] text-slate-400 mb-0.5">Kind</label>
+                      <select class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono" [(ngModel)]="draft.kind">
+                        @for (k of nodeKinds; track k) {
+                          <option [value]="k">{{ k }}</option>
+                        }
+                      </select>
+                    </div>
+                    <div>
+                      <label class="block text-[11px] text-slate-400 mb-0.5">Contract Min Tier</label>
+                      <select class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono" [(ngModel)]="draft.min_tier" (ngModelChange)="draft.effective_min_tier = $event">
+                        @for (t of tiers; track t) {
+                          <option [value]="t">{{ t }}</option>
+                        }
+                      </select>
+                    </div>
+                    <div>
+                      <label class="block text-[11px] text-slate-400 mb-0.5">Effective Tier</label>
+                      <select class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono" [(ngModel)]="draft.effective_min_tier">
+                        @for (t of tiers; track t) {
+                          <option [value]="t">{{ t }}</option>
+                        }
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="grid grid-cols-4 gap-2">
+                    <div>
+                      <label class="block text-[11px] text-slate-400 mb-0.5">Priority</label>
+                      <input type="number" class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono" [(ngModel)]="draft.priority" />
+                    </div>
+                    <div>
+                      <label class="block text-[11px] text-slate-400 mb-0.5">CP Weight</label>
+                      <input type="number" step="0.5" min="0.5" class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono" [(ngModel)]="draft.est_weight" />
+                    </div>
+                    <div>
+                      <label class="block text-[11px] text-slate-400 mb-0.5">Max Retries</label>
+                      <input type="number" min="1" class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono" [(ngModel)]="draft.max_retries" />
+                    </div>
+                    <div>
+                      <label class="block text-[11px] text-slate-400 mb-0.5">Budget ($)</label>
+                      <input type="text" placeholder="unlim" class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono" [(ngModel)]="draft.budget_usd" />
+                    </div>
+                  </div>
+
+                  <div class="flex items-center justify-between gap-2 text-xs">
+                    <label class="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                      <input type="checkbox" class="accent-cyan-500" [(ngModel)]="draft.reverify_before_rerun" />
+                      Fast re-verify on STALE (0 LLM tokens if gates pass)
+                    </label>
+                    <div class="flex items-center gap-1 font-mono text-[11px] text-slate-400">
+                      <span>TTL(s):</span>
+                      <input type="number" class="w-16 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-xs" [(ngModel)]="draft.timeout_sec" />
+                    </div>
+                  </div>
+
+                  <!-- Capabilities Chip Editor -->
+                  <div>
+                    <label class="block text-[11px] text-slate-400 mb-1">Required Capabilities</label>
+                    <div class="flex flex-wrap gap-1 mb-1.5">
+                      @for (cap of draft.capabilities; track cap; let i = $index) {
+                        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-500/20 border border-cyan-500/40 text-cyan-200 font-mono text-[11px]">
+                          {{ cap }}
+                          <button class="hover:text-white" (click)="removeChip(draft.capabilities, i)">×</button>
+                        </span>
+                      }
+                    </div>
+                    <div class="flex gap-1">
+                      <input
+                        class="flex-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono"
+                        placeholder="Add capability (e.g. code:go)"
+                        [(ngModel)]="newCapInput"
+                        (keydown.enter)="addChip(draft.capabilities, newCapInput); newCapInput = ''"
+                      />
+                      <button
+                        class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs"
+                        (click)="addChip(draft.capabilities, newCapInput); newCapInput = ''"
+                      >
+                        Add
+                      </button>
+                    </div>
+                    <div class="flex flex-wrap gap-1 mt-1">
+                      @for (preset of capPresets; track preset) {
+                        <button
+                          class="px-1.5 py-0.5 rounded bg-slate-800/70 hover:bg-slate-700 text-[10px] font-mono text-slate-400"
+                          (click)="addChip(draft.capabilities, preset)"
+                        >
+                          +{{ preset }}
+                        </button>
+                      }
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 2. Code Workspace (only for kind === 'code') -->
+                @if (draft.kind === 'code') {
+                  <div class="pt-2 border-t border-slate-800 space-y-2">
+                    <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Code Isolation & Write Scope</div>
+                    <div class="grid grid-cols-3 gap-2 items-end">
+                      <div>
+                        <label class="block text-[11px] text-slate-400 mb-0.5">Workspace Mode</label>
+                        <select class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono" [(ngModel)]="draft.workspace_mode">
+                          <option value="worktree">worktree</option>
+                          <option value="read_only">read_only</option>
+                        </select>
+                      </div>
+                      <div class="col-span-2 flex gap-1">
+                        <input
+                          class="flex-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono"
+                          placeholder="Add write_scope glob (e.g. internal/auth/**)"
+                          [(ngModel)]="newScopeInput"
+                          (keydown.enter)="addChip(draft.write_scope, newScopeInput); newScopeInput = ''"
+                        />
+                        <button
+                          class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs"
+                          (click)="addChip(draft.write_scope, newScopeInput); newScopeInput = ''"
+                        >
+                          Add
+                        </button>
+                      </div>
+                    </div>
+                    @if (draft.write_scope.length > 0) {
+                      <div class="flex flex-wrap gap-1">
+                        @for (glob of draft.write_scope; track glob; let i = $index) {
+                          <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 font-mono text-[11px]">
+                            {{ glob }}
+                            <button class="hover:text-white" (click)="removeChip(draft.write_scope, i)">×</button>
+                          </span>
+                        }
+                      </div>
+                    }
+                  </div>
+                }
+
+                <!-- 3. Inputs & Outputs -->
+                <div class="pt-2 border-t border-slate-800 space-y-2">
+                  <div class="flex items-center justify-between">
+                    <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Inputs (DATA Dependencies)</span>
+                    <button class="text-[11px] font-mono text-cyan-400 hover:text-cyan-300" (click)="addInputRow(draft)">+ Input</button>
+                  </div>
+                  @for (inp of draft.inputs; track $index; let i = $index) {
+                    <div class="p-2 rounded bg-slate-950 border border-slate-800 grid grid-cols-12 gap-1.5 items-center text-[11px] font-mono">
+                      <input class="col-span-3 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5" placeholder="name" [(ngModel)]="inp.name" />
+                      <select class="col-span-3 bg-slate-900 border border-slate-700 rounded px-1 py-0.5" [(ngModel)]="inp.from_node">
+                        <option value="">from_node</option>
+                        @for (on of otherNodes(); track on.node_id) {
+                          <option [value]="on.node_id">{{ on.node_id }}</option>
+                        }
+                      </select>
+                      <input class="col-span-3 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5" placeholder="artifact" [(ngModel)]="inp.artifact" />
+                      <select class="col-span-2 bg-slate-900 border border-slate-700 rounded px-1 py-0.5" [(ngModel)]="inp.type">
+                        @for (t of artifactTypes; track t) {
+                          <option [value]="t">{{ t }}</option>
+                        }
+                      </select>
+                      <button class="col-span-1 text-rose-400 hover:text-rose-300 text-right" (click)="draft.inputs.splice(i, 1)">×</button>
+                    </div>
+                  }
+
+                  <div class="flex items-center justify-between pt-1">
+                    <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Outputs</span>
+                    <button class="text-[11px] font-mono text-cyan-400 hover:text-cyan-300" (click)="addOutputRow(draft)">+ Output</button>
+                  </div>
+                  @for (out of draft.outputs; track $index; let i = $index) {
+                    <div class="p-2 rounded bg-slate-950 border border-slate-800 grid grid-cols-12 gap-1.5 items-center text-[11px] font-mono">
+                      <input class="col-span-5 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5" placeholder="output name" [(ngModel)]="out.name" />
+                      <select class="col-span-4 bg-slate-900 border border-slate-700 rounded px-1 py-0.5" [(ngModel)]="out.type">
+                        @for (t of artifactTypes; track t) {
+                          <option [value]="t">{{ t }}</option>
+                        }
+                      </select>
+                      <label class="col-span-2 flex items-center gap-1 text-[10px] text-slate-400">
+                        <input type="checkbox" class="accent-cyan-500" [(ngModel)]="out.required" /> req
+                      </label>
+                      <button class="col-span-1 text-rose-400 hover:text-rose-300 text-right" (click)="draft.outputs.splice(i, 1)">×</button>
+                    </div>
+                  }
+                </div>
+
+                <!-- 4. Verification Gates Builder -->
+                <div class="pt-2 border-t border-slate-800 space-y-2">
+                  <div class="flex items-center justify-between">
+                    <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Deterministic Gates</span>
+                    <button class="text-[11px] font-mono text-cyan-400 hover:text-cyan-300" (click)="addGateRow(draft)">+ Gate</button>
+                  </div>
+                  @for (g of draft.deterministic; track $index; let i = $index) {
+                    <div class="p-2 rounded bg-slate-950 border border-slate-800 space-y-1.5 text-[11px] font-mono">
+                      <div class="flex gap-1.5 items-center">
+                        <input class="w-28 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5" placeholder="gate id" [(ngModel)]="g.id" />
+                        <select class="bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5" [(ngModel)]="g.type">
+                          <option value="cmd">cmd</option>
+                          <option value="diff_scope">diff_scope</option>
+                          <option value="json_schema">json_schema</option>
+                          <option value="file_exists">file_exists</option>
+                        </select>
+                        <button class="ml-auto text-rose-400 hover:text-rose-300" (click)="draft.deterministic.splice(i, 1)">remove</button>
+                      </div>
+                      @if (g.type === 'cmd') {
+                        <div class="flex gap-1.5">
+                          <input class="flex-1 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5" placeholder="go test -race ./..." [(ngModel)]="g.cmd" />
+                          <input type="number" class="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5" placeholder="sec" [(ngModel)]="g.timeout_sec" />
+                        </div>
+                      } @else if (g.type === 'diff_scope') {
+                        <input class="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5" placeholder="Comma-separated globs (e.g. internal/auth/**)" [(ngModel)]="g.allowed_paths" />
+                      } @else if (g.type === 'json_schema') {
+                        <input class="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5" placeholder="target_output name" [(ngModel)]="g.target_output" />
+                      } @else if (g.type === 'file_exists') {
+                        <input class="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5" placeholder="relative file path" [(ngModel)]="g.path" />
+                      }
+                    </div>
+                  }
+
+                  <!-- Semantic Verifier -->
+                  <div class="p-2 rounded bg-slate-950 border border-slate-800 space-y-2">
+                    <label class="flex items-center gap-2 text-xs font-medium text-violet-300 cursor-pointer">
+                      <input type="checkbox" class="accent-violet-500" [(ngModel)]="draft.semantic_required" />
+                      Require Independent Semantic Verifier
+                    </label>
+                    @if (draft.semantic_required) {
+                      <div class="grid grid-cols-3 gap-2 text-[11px]">
+                        <div>
+                          <label class="block text-slate-400 mb-0.5">Verifier Tier</label>
+                          <select class="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 font-mono" [(ngModel)]="draft.semantic_min_tier">
+                            @for (t of tiers; track t) {
+                              <option [value]="t">{{ t }}</option>
+                            }
+                          </select>
+                        </div>
+                        <label class="flex items-center gap-1 text-slate-300 cursor-pointer">
+                          <input type="checkbox" class="accent-violet-500" [(ngModel)]="draft.semantic_forbid_same_worker" />
+                          Forbid same worker
+                        </label>
+                        <label class="flex items-center gap-1 text-slate-300 cursor-pointer">
+                          <input type="checkbox" class="accent-violet-500" [(ngModel)]="draft.semantic_prefer_different_model" />
+                          Cross-model review
+                        </label>
+                      </div>
+                      <div class="flex gap-1">
+                        <input
+                          class="flex-1 bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-[11px] font-mono"
+                          placeholder="Verifier capability (e.g. review:security)"
+                          [(ngModel)]="newSemCapInput"
+                          (keydown.enter)="addChip(draft.semantic_caps, newSemCapInput); newSemCapInput = ''"
+                        />
+                        <button class="px-2 py-0.5 rounded bg-slate-800 text-[11px]" (click)="addChip(draft.semantic_caps, newSemCapInput); newSemCapInput = ''">Add</button>
+                      </div>
+                      @if (draft.semantic_caps.length) {
+                        <div class="flex flex-wrap gap-1">
+                          @for (sc of draft.semantic_caps; track sc; let i = $index) {
+                            <span class="px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200 font-mono text-[10px]">
+                              {{ sc }} <button (click)="removeChip(draft.semantic_caps, i)">×</button>
+                            </span>
+                          }
+                        </div>
+                      }
+                      <textarea class="w-full h-16 bg-slate-900 border border-slate-700 rounded p-1.5 text-xs font-mono" placeholder="Verification rubric criteria..." [(ngModel)]="draft.semantic_rubric"></textarea>
+                    }
+                  </div>
+
+                  <!-- Human Gate -->
+                  <div class="p-2 rounded bg-slate-950 border border-slate-800 space-y-1.5">
+                    <label class="flex items-center gap-2 text-xs font-medium text-amber-300 cursor-pointer">
+                      <input type="checkbox" class="accent-amber-500" [(ngModel)]="draft.human_gate_required" />
+                      Require Human Sign-Off Gate
+                    </label>
+                    @if (draft.human_gate_required) {
+                      <input class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs" placeholder="Approval prompt for operator..." [(ngModel)]="draft.human_gate_prompt" />
+                    }
+                  </div>
+                </div>
+              } @else {
+                <!-- Advanced YAML Mode -->
+                <textarea
+                  class="w-full h-[380px] bg-slate-950 border border-slate-800 rounded p-2.5 font-mono text-[11px] text-slate-200 focus:outline-none focus:border-cyan-500"
+                  [(ngModel)]="contractYaml"
+                  spellcheck="false"
+                ></textarea>
+              }
+
+              <!-- Connected Edges -->
+              <div class="pt-2 border-t border-slate-800">
+                <div class="text-[10px] font-semibold text-slate-400 uppercase mb-1">Connected Edges</div>
+                @if (selectedNodeEdges().length === 0) {
+                  <div class="text-[11px] font-mono text-slate-500">None</div>
+                }
+                @for (e of selectedNodeEdges(); track $index) {
+                  <div class="flex items-center justify-between text-[11px] font-mono bg-slate-950 border border-slate-800 rounded px-2 py-1 mb-1">
+                    <span>{{ e.from_node }} → {{ e.to_node }} <span class="text-slate-500">({{ e.edge_kind }})</span></span>
+                    <button class="text-rose-400 hover:text-rose-300" (click)="removeEdge(e)">remove</button>
+                  </div>
+                }
+              </div>
+            </div>
+          </mat-tab>
+
+          <mat-tab label="Artifacts & Diff">
+            <div class="p-3 space-y-3 overflow-y-auto max-h-[calc(100vh-235px)] select-text">
+              <div>
+                <div class="text-[11px] font-semibold text-slate-400 uppercase mb-1">Artifacts ({{ selectedNodeArtifacts().length }})</div>
+                @if (selectedNodeArtifacts().length === 0) {
+                  <div class="text-xs text-slate-500 font-mono">No artifacts emitted yet.</div>
+                }
+                @for (a of selectedNodeArtifacts(); track a.artifact_id + a.attempt) {
+                  <div
+                    class="p-2 rounded bg-slate-950 border border-slate-800 hover:border-cyan-600/50 cursor-pointer mb-1.5"
+                    (click)="previewArtifact(a)"
+                  >
+                    <div class="flex items-center justify-between font-mono text-xs">
+                      <span class="text-cyan-300">{{ a.name }}</span>
+                      <span class="text-slate-500">a{{ a.attempt }} · {{ a.artifact_type }}</span>
+                    </div>
+                    <div class="font-mono text-[10px] text-slate-500 truncate">{{ a.artifact_id }}</div>
+                  </div>
+                }
+              </div>
+
+              @if (artifactPreview(); as ap) {
+                <div class="rounded bg-slate-950 border border-slate-700 p-2">
+                  <div class="text-[11px] font-mono text-cyan-300 mb-1">{{ ap.name }} ({{ ap.hash.slice(0, 12) }})</div>
+                  <pre class="text-[11px] font-mono text-slate-200 whitespace-pre-wrap overflow-x-auto max-h-48">{{ ap.text }}</pre>
+                </div>
+              }
+
+              <div>
+                <div class="flex items-center justify-between mb-1">
+                  <span class="text-[11px] font-semibold text-slate-400 uppercase">Git Worktree Diff</span>
+                  @if (nodeDiffMeta()) {
+                    <span class="font-mono text-[10px] text-slate-500">{{ nodeDiffMeta() }}</span>
+                  }
+                </div>
+                @if (!nodeDiff()) {
+                  <div class="text-xs text-slate-500 font-mono">No git diff available for this node.</div>
+                } @else {
+                  <div class="rounded bg-slate-950 border border-slate-800 p-2 font-mono text-[11px] overflow-x-auto max-h-72">
+                    @for (line of diffLines(nodeDiff()); track $index) {
+                      <div
+                        [class.text-emerald-300]="line.startsWith('+') && !line.startsWith('+++')"
+                        [class.text-rose-300]="line.startsWith('-') && !line.startsWith('---')"
+                        [class.text-cyan-300]="line.startsWith('@@')"
+                        [class.text-slate-400]="!line.startsWith('+') && !line.startsWith('-') && !line.startsWith('@@')"
+                      >{{ line }}</div>
+                    }
+                  </div>
+                }
+              </div>
+            </div>
+          </mat-tab>
+
+          <mat-tab label="Gates & Errors">
+            <div class="p-3 space-y-3 overflow-y-auto max-h-[calc(100vh-235px)] select-text">
+              @if (!n.last_error) {
+                <div class="text-xs text-slate-400 font-mono">No failing gates or critic findings recorded.</div>
+              } @else {
+                <div class="p-2.5 rounded bg-rose-950/40 border border-rose-800/60 space-y-1">
+                  <div class="font-mono text-xs font-semibold text-rose-300">
+                    {{ n.last_error.class }} · {{ n.last_error.reason }}
+                  </div>
+                  @if (n.last_error.detail) {
+                    <div class="text-xs text-rose-200 whitespace-pre-wrap">{{ n.last_error.detail }}</div>
+                  }
+                </div>
+
+                @for (gr of n.last_error.gate_results ?? []; track gr.gate_id) {
+                  <div class="p-2 rounded bg-slate-950 border border-slate-800 space-y-1 font-mono text-[11px]">
+                    <div class="flex justify-between">
+                      <span [class.text-emerald-400]="gr.passed" [class.text-rose-400]="!gr.passed">
+                        [{{ gr.passed ? 'PASS' : 'FAIL' }}] {{ gr.gate_id }} ({{ gr.type }})
+                      </span>
+                      <span class="text-slate-500">{{ gr.duration_ms }}ms</span>
+                    </div>
+                    @if (gr.error) {
+                      <div class="text-rose-300">{{ gr.error }}</div>
+                    }
+                    @if (gr.stderr_tail) {
+                      <pre class="text-slate-400 whitespace-pre-wrap">{{ gr.stderr_tail }}</pre>
+                    }
+                  </div>
+                }
+
+                @if (n.last_error.verify_report; as vr) {
+                  <div class="p-2 rounded bg-slate-950 border border-violet-800/50 space-y-1.5">
+                    <div class="text-xs font-semibold text-violet-300">Semantic Critic Report</div>
+                    <div class="text-xs text-slate-300">{{ vr.summary }}</div>
+                    @for (f of vr.findings ?? []; track $index) {
+                      <div class="text-[11px] font-mono bg-slate-900 p-1.5 rounded border border-slate-800">
+                        <span class="text-amber-300">{{ f.file || f.field }}@if(f.line){:{{ f.line }}}</span> — {{ f.message }}
+                      </div>
+                    }
+                  </div>
+                }
+              }
+            </div>
+          </mat-tab>
+        </mat-tab-group>
+      </aside>
+    }
+  </div>
+
+  <!-- BOTTOM SWARM BAR -->
+  <footer class="h-12 shrink-0 border-t border-slate-800 bg-slate-900/95 px-4 flex items-center justify-between gap-4 overflow-x-auto">
+    <div class="flex items-center gap-2 shrink-0">
+      <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Swarm</span>
+      @if (api.snapshot()?.workers?.length === 0) {
+        <span class="text-xs font-mono text-slate-500">No workers connected</span>
+      }
+      @for (w of api.snapshot()?.workers ?? []; track w.worker_id) {
+        <div
+          class="flex items-center gap-1.5 px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[11px] font-mono"
+          [matTooltip]="'Caps: ' + ((w.capabilities || []).join(', ') || 'any')"
+        >
+          <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
+          <span class="text-slate-200">{{ w.model || w.worker_id }}</span>
+          <span class="px-1 rounded text-[10px]" [ngClass]="tierClass(w.tier)">{{ w.tier }}</span>
+          <span class="text-slate-500">{{ formatAgo(w.last_seen_at) }}</span>
+        </div>
+      }
+    </div>
+
+    <div class="flex items-center gap-2 text-[11px] font-mono text-slate-400 truncate" matTooltip="Latest committed event sequence number">
+      @if (api.events().length > 0) {
+        <span class="text-cyan-400">#{{ api.events()[0].seq }}</span>
+        <span class="text-slate-200">{{ api.events()[0].event_type }}</span>
+        <span class="text-slate-500">by {{ api.events()[0].actor_id }}</span>
+      } @else {
+        <span>seq #{{ api.lastSeq() }}</span>
+      }
+    </div>
+  </footer>
+
+  <!-- ADD NODE MODAL (Form + YAML) -->
+  @if (showAddNodeModal()) {
+    <div class="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
+      <div class="bg-slate-900 border border-slate-700 rounded-lg w-full max-w-xl p-4 space-y-3 shadow-2xl max-h-[85vh] overflow-y-auto">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-cyan-300">Add Node</h3>
+          <div class="flex items-center gap-2">
+            <div class="inline-flex rounded bg-slate-800 p-0.5 text-[11px] font-mono">
+              <button class="px-2 py-0.5 rounded" [class.bg-cyan-600]="addNodeMode() === 'form'" (click)="switchAddNodeMode('form')">Form</button>
+              <button class="px-2 py-0.5 rounded" [class.bg-cyan-600]="addNodeMode() === 'yaml'" (click)="switchAddNodeMode('yaml')">YAML</button>
+            </div>
+            <button class="text-slate-400 hover:text-white" (click)="showAddNodeModal.set(false)">✕</button>
+          </div>
+        </div>
+
+        @if (addNodeMode() === 'form') {
+          <div class="space-y-2.5 text-xs">
+            <div class="grid grid-cols-2 gap-2">
+              <div>
+                <label class="block text-slate-400 mb-0.5">Node ID</label>
+                <input class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono" [(ngModel)]="addNodeDraft.id" />
+              </div>
+              <div>
+                <label class="block text-slate-400 mb-0.5">Title</label>
+                <input class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1" [(ngModel)]="addNodeDraft.title" />
+              </div>
+            </div>
+            <div class="grid grid-cols-3 gap-2">
+              <div>
+                <label class="block text-slate-400 mb-0.5">Kind</label>
+                <select class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono" [(ngModel)]="addNodeDraft.kind">
+                  @for (k of nodeKinds; track k) {
+                    <option [value]="k">{{ k }}</option>
+                  }
+                </select>
+              </div>
+              <div>
+                <label class="block text-slate-400 mb-0.5">Min Tier</label>
+                <select class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono" [(ngModel)]="addNodeDraft.min_tier">
+                  @for (t of tiers; track t) {
+                    <option [value]="t">{{ t }}</option>
+                  }
+                </select>
+              </div>
+              <div>
+                <label class="block text-slate-400 mb-0.5">Priority</label>
+                <input type="number" class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono" [(ngModel)]="addNodeDraft.priority" />
+              </div>
+            </div>
+            <div>
+              <label class="block text-slate-400 mb-0.5">Goal</label>
+              <textarea class="w-full h-20 bg-slate-950 border border-slate-700 rounded px-2 py-1" [(ngModel)]="addNodeDraft.goal"></textarea>
+            </div>
+            @if (addNodeDraft.kind === 'code') {
+              <div>
+                <label class="block text-slate-400 mb-0.5">Write Scope Globs</label>
+                <div class="flex gap-1 mb-1">
+                  <input class="flex-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono" placeholder="e.g. internal/auth/**" [(ngModel)]="addNodeScopeInput" (keydown.enter)="addChip(addNodeDraft.write_scope, addNodeScopeInput); addNodeScopeInput = ''" />
+                  <button class="px-2 py-1 rounded bg-slate-800" (click)="addChip(addNodeDraft.write_scope, addNodeScopeInput); addNodeScopeInput = ''">Add</button>
+                </div>
+                <div class="flex flex-wrap gap-1">
+                  @for (g of addNodeDraft.write_scope; track g; let i = $index) {
+                    <span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 font-mono text-[11px]">{{ g }} <button (click)="removeChip(addNodeDraft.write_scope, i)">×</button></span>
+                  }
+                </div>
+              </div>
+            }
+            <div>
+              <label class="block text-slate-400 mb-0.5">Capabilities</label>
+              <div class="flex gap-1 mb-1">
+                <input class="flex-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono" placeholder="e.g. code:go" [(ngModel)]="addNodeCapInput" (keydown.enter)="addChip(addNodeDraft.capabilities, addNodeCapInput); addNodeCapInput = ''" />
+                <button class="px-2 py-1 rounded bg-slate-800" (click)="addChip(addNodeDraft.capabilities, addNodeCapInput); addNodeCapInput = ''">Add</button>
+              </div>
+              <div class="flex flex-wrap gap-1">
+                @for (c of addNodeDraft.capabilities; track c; let i = $index) {
+                  <span class="px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-200 font-mono text-[11px]">{{ c }} <button (click)="removeChip(addNodeDraft.capabilities, i)">×</button></span>
+                }
+              </div>
+            </div>
+          </div>
+        } @else {
+          <textarea class="w-full h-72 bg-slate-950 border border-slate-800 rounded p-2.5 font-mono text-xs text-slate-200 select-text" [(ngModel)]="addNodeYaml" spellcheck="false"></textarea>
+        }
+
+        <div class="flex justify-end gap-2">
+          <button class="px-3 py-1.5 rounded bg-slate-800 text-xs" (click)="showAddNodeModal.set(false)">Cancel</button>
+          <button class="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white" (click)="confirmAddNode()">Add Node</button>
+        </div>
+      </div>
+    </div>
+  }
+
+  <!-- SPLIT NODE MODAL (Form + YAML) -->
+  @if (showSplitModal()) {
+    <div class="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
+      <div class="bg-slate-900 border border-slate-700 rounded-lg w-full max-w-2xl p-4 space-y-3 shadow-2xl max-h-[85vh] overflow-y-auto">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-cyan-300">Split Node `{{ selectedNode()?.node_id }}` (Atomic PREEMPT)</h3>
+          <div class="flex items-center gap-2">
+            <div class="inline-flex rounded bg-slate-800 p-0.5 text-[11px] font-mono">
+              <button class="px-2 py-0.5 rounded" [class.bg-cyan-600]="splitMode() === 'form'" (click)="switchSplitMode('form')">Form</button>
+              <button class="px-2 py-0.5 rounded" [class.bg-cyan-600]="splitMode() === 'yaml'" (click)="switchSplitMode('yaml')">YAML</button>
+            </div>
+            <button class="text-slate-400 hover:text-white" (click)="showSplitModal.set(false)">✕</button>
+          </div>
+        </div>
+
+        @if (splitMode() === 'form') {
+          <div class="space-y-2">
+            @for (card of splitCards; track $index; let i = $index) {
+              <div class="p-2.5 rounded bg-slate-950 border border-slate-800 space-y-2 text-xs">
+                <div class="flex items-center justify-between">
+                  <span class="font-mono text-cyan-300">Sub-node #{{ i + 1 }}</span>
+                  @if (splitCards.length > 2) {
+                    <button class="text-rose-400 text-[11px]" (click)="splitCards.splice(i, 1)">remove</button>
+                  }
+                </div>
+                <div class="grid grid-cols-4 gap-2">
+                  <input class="bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono" placeholder="id" [(ngModel)]="card.id" />
+                  <input class="bg-slate-900 border border-slate-700 rounded px-2 py-1" placeholder="title" [(ngModel)]="card.title" />
+                  <select class="bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono" [(ngModel)]="card.kind">
+                    @for (k of nodeKinds; track k) {
+                      <option [value]="k">{{ k }}</option>
+                    }
+                  </select>
+                  <select class="bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono" [(ngModel)]="card.min_tier">
+                    @for (t of tiers; track t) {
+                      <option [value]="t">{{ t }}</option>
+                    }
+                  </select>
+                </div>
+                <textarea class="w-full h-14 bg-slate-900 border border-slate-700 rounded px-2 py-1" placeholder="Sub-node goal..." [(ngModel)]="card.goal"></textarea>
+              </div>
+            }
+            <button class="text-xs font-mono text-cyan-400 hover:text-cyan-300" (click)="addSplitCard()">+ Add another sub-node</button>
+          </div>
+        } @else {
+          <textarea class="w-full h-80 bg-slate-950 border border-slate-800 rounded p-2.5 font-mono text-xs text-slate-200 select-text" [(ngModel)]="splitSubNodesYaml" spellcheck="false"></textarea>
+        }
+
+        <div class="flex justify-end gap-2">
+          <button class="px-3 py-1.5 rounded bg-slate-800 text-xs" (click)="showSplitModal.set(false)">Cancel</button>
+          <button class="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white" (click)="confirmSplit()">Execute Split</button>
+        </div>
+      </div>
+    </div>
+  }
+
+  <!-- MERGE NODES MODAL -->
+  @if (showMergeModal()) {
+    <div class="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
+      <div class="bg-slate-900 border border-slate-700 rounded-lg w-full max-w-lg p-4 space-y-3 shadow-2xl">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-violet-300">Merge Nodes (Convexity-Checked)</h3>
+          <button class="text-slate-400 hover:text-white" (click)="showMergeModal.set(false)">✕</button>
+        </div>
+        <div class="text-xs text-slate-400">Select 2 or more nodes to collapse into one node:</div>
+        <div class="max-h-36 overflow-y-auto space-y-1 bg-slate-950 border border-slate-800 rounded p-2">
+          @for (node of api.snapshot()?.nodes ?? []; track node.node_id) {
+            <label class="flex items-center gap-2 text-xs font-mono cursor-pointer">
+              <input type="checkbox" class="accent-violet-500" [checked]="mergeSelection.has(node.node_id)" (change)="toggleMergeTarget(node.node_id)" />
+              <span>{{ node.node_id }}</span>
+              <span class="text-slate-500">({{ node.state }})</span>
+            </label>
+          }
+        </div>
+        <div class="grid grid-cols-2 gap-2 text-xs">
+          <input class="bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono" placeholder="merged_node id" [(ngModel)]="mergeNewId" />
+          <input class="bg-slate-950 border border-slate-700 rounded px-2 py-1" placeholder="title" [(ngModel)]="mergeNewTitle" />
+          <select class="bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono" [(ngModel)]="mergeNewKind">
+            @for (k of nodeKinds; track k) {
+              <option [value]="k">{{ k }}</option>
+            }
+          </select>
+          <select class="bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono" [(ngModel)]="mergeNewTier">
+            @for (t of tiers; track t) {
+              <option [value]="t">{{ t }}</option>
+            }
+          </select>
+        </div>
+        <textarea class="w-full h-16 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs" placeholder="Merged node goal..." [(ngModel)]="mergeNewGoal"></textarea>
+        <div class="flex justify-end gap-2">
+          <button class="px-3 py-1.5 rounded bg-slate-800 text-xs" (click)="showMergeModal.set(false)">Cancel</button>
+          <button class="px-3 py-1.5 rounded bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white" (click)="confirmMergeNodes()">Merge Selected</button>
+        </div>
+      </div>
+    </div>
+  }
+
+  <!-- ADD EDGE MODAL -->
+  @if (showAddEdgeModal()) {
+    <div class="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
+      <div class="bg-slate-900 border border-slate-700 rounded-lg w-full max-w-md p-4 space-y-3 shadow-2xl">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-indigo-300">Add Directed Edge</h3>
+          <button class="text-slate-400 hover:text-white" (click)="showAddEdgeModal.set(false)">✕</button>
+        </div>
+        <div class="space-y-2 text-xs font-mono">
+          <div>
+            <label class="block text-slate-400 mb-1">From Node</label>
+            <select class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5" [(ngModel)]="newEdgeFrom">
+              @for (n of api.snapshot()?.nodes ?? []; track n.node_id) {
+                <option [value]="n.node_id">{{ n.node_id }}</option>
+              }
+            </select>
+          </div>
+          <div>
+            <label class="block text-slate-400 mb-1">To Node</label>
+            <select class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5" [(ngModel)]="newEdgeTo">
+              @for (n of api.snapshot()?.nodes ?? []; track n.node_id) {
+                <option [value]="n.node_id">{{ n.node_id }}</option>
+              }
+            </select>
+          </div>
+          <div>
+            <label class="block text-slate-400 mb-1">Edge Kind</label>
+            <select class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5" [(ngModel)]="newEdgeKind">
+              <option value="ORDER">ORDER</option>
+              <option value="DATA">DATA</option>
+            </select>
+          </div>
+          @if (newEdgeKind === 'DATA') {
+            <div class="grid grid-cols-2 gap-2">
+              <input class="bg-slate-950 border border-slate-700 rounded px-2 py-1" placeholder="from_artifact" [(ngModel)]="newEdgeFromArtifact" />
+              <input class="bg-slate-950 border border-slate-700 rounded px-2 py-1" placeholder="to_input" [(ngModel)]="newEdgeToInput" />
+            </div>
+          }
+        </div>
+        <div class="flex justify-end gap-2">
+          <button class="px-3 py-1.5 rounded bg-slate-800 text-xs" (click)="showAddEdgeModal.set(false)">Cancel</button>
+          <button class="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white" (click)="confirmAddEdge()">Add Edge</button>
+        </div>
+      </div>
+    </div>
+  }
+
+  <!-- GRAPH SETTINGS MODAL -->
+  @if (showGraphSettingsModal()) {
+    <div class="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
+      <div class="bg-slate-900 border border-slate-700 rounded-lg w-full max-w-md p-4 space-y-3 shadow-2xl">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-emerald-300">Graph Settings</h3>
+          <button class="text-slate-400 hover:text-white" (click)="showGraphSettingsModal.set(false)">✕</button>
+        </div>
+        <div class="space-y-2 text-xs">
+          <div>
+            <label class="block text-slate-400 mb-1">Graph Title</label>
+            <input class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5" [(ngModel)]="graphTitleDraft" />
+          </div>
+          <div>
+            <label class="block text-slate-400 mb-1">Budget Cap (USD — leave empty for unlimited)</label>
+            <input type="text" class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 font-mono" [(ngModel)]="graphBudgetDraft" placeholder="e.g. 5.00" />
+          </div>
+        </div>
+        <div class="flex justify-end gap-2">
+          <button class="px-3 py-1.5 rounded bg-slate-800 text-xs" (click)="showGraphSettingsModal.set(false)">Cancel</button>
+          <button class="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white" (click)="saveGraphSettings()">Save</button>
+        </div>
+      </div>
+    </div>
+  }
+
+  <!-- IMPORT / APPLY PLAN MODAL -->
+  @if (showImportPlanModal()) {
+    <div class="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
+      <div class="bg-slate-900 border border-slate-700 rounded-lg w-full max-w-2xl p-4 space-y-3 shadow-2xl">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-cyan-300">Import / Apply Graph Plan (YAML)</h3>
+          <button class="text-slate-400 hover:text-white" (click)="showImportPlanModal.set(false)">✕</button>
+        </div>
+        <div class="grid grid-cols-3 gap-2 text-xs">
+          <div>
+            <label class="block text-slate-400 mb-0.5">Graph ID</label>
+            <input class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono" [(ngModel)]="importGraphId" />
+          </div>
+          <div class="col-span-2">
+            <label class="block text-slate-400 mb-0.5">Git Repo Root (optional, for code/merge nodes)</label>
+            <input class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono" placeholder="/path/to/repo" [(ngModel)]="importRepoRoot" />
+          </div>
+        </div>
+        <div class="flex items-center justify-between text-xs">
+          <span class="text-slate-400">Paste plan YAML or upload a `.yaml` file:</span>
+          <input type="file" accept=".yaml,.yml,.json" class="text-[11px] text-slate-300" (change)="onPlanFileSelected($event)" />
+        </div>
+        <textarea class="w-full h-72 bg-slate-950 border border-slate-800 rounded p-2.5 font-mono text-xs text-slate-200 select-text" [(ngModel)]="importPlanYaml" spellcheck="false"></textarea>
+        <div class="flex justify-end gap-2">
+          <button class="px-3 py-1.5 rounded bg-slate-800 text-xs" (click)="showImportPlanModal.set(false)">Cancel</button>
+          <button class="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white" (click)="confirmImportPlan()">Apply Plan</button>
+        </div>
+      </div>
+    </div>
+  }
+
+  <!-- LEGEND MODAL -->
+  @if (showLegendModal()) {
+    <div class="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4" (click)="showLegendModal.set(false)">
+      <div class="bg-slate-900 border border-slate-700 rounded-lg w-full max-w-2xl p-4 space-y-3 shadow-2xl max-h-[85vh] overflow-y-auto select-text" (click)="$event.stopPropagation()">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-cyan-300">DAG Legend — Badges, Abbreviations & Statuses</h3>
+          <button class="text-slate-400 hover:text-white" (click)="showLegendModal.set(false)">✕</button>
+        </div>
+        <div class="grid grid-cols-2 gap-3 text-xs">
+          <div class="space-y-1.5">
+            <div class="font-semibold text-slate-300 uppercase text-[11px]">Card Badges</div>
+            <div><span class="font-mono text-amber-300">CP 6.5</span> — Critical Path bottleneck weight (prioritized by router)</div>
+            <div><span class="font-mono text-slate-300">a0 / a1</span> — Executor attempt count</div>
+            <div><span class="font-mono text-teal-300">fast</span> / <span class="font-mono text-cyan-300">standard</span> / <span class="font-mono text-fuchsia-300">frontier</span> — Min model tier</div>
+            <div><span class="font-mono text-slate-300">code / generic / merge / gate</span> — Execution kind</div>
+            <div><span class="font-mono text-amber-300">⏸</span> — Paused (workers skip this node)</div>
+            <div><span class="font-mono text-cyan-300">v12</span> — Graph OCC version</div>
+            <div><span class="font-mono text-slate-300">seq #</span> — Event log sequence number</div>
+          </div>
+          <div class="space-y-1.5">
+            <div class="font-semibold text-slate-300 uppercase text-[11px]">Node Statuses</div>
+            <div><span class="font-mono text-slate-300">BLOCKED</span> — Waiting on upstream parents</div>
+            <div><span class="font-mono text-indigo-300">READY</span> — Eligible for worker claim</div>
+            <div><span class="font-mono text-sky-300">LEASED / RUNNING</span> — Actively executing</div>
+            <div><span class="font-mono text-violet-300">VERIFYING</span> — Awaiting independent semantic verifier</div>
+            <div><span class="font-mono text-amber-200">AWAITING_HUMAN</span> — Needs Approve/Reject in Inspector</div>
+            <div><span class="font-mono text-emerald-300">DONE</span> — Verified and complete</div>
+            <div><span class="font-mono text-amber-300">STALE</span> — Upstream changed; tries Early Cutoff / fast re-verify</div>
+            <div><span class="font-mono text-rose-300">NEEDS_REPLAN</span> — Hit max_retries, blocked_by_spec, or merge conflict</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  }
+</div>

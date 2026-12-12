@@ -1,0 +1,145 @@
+title: "Parallel Security Feature Swarm"
+strict_scopes: true
+budget_usd: 5.00
+
+nodes:
+  - id: define-auth-interface
+    title: "Define AuthConfig & Middleware Interfaces"
+    kind: code
+    priority: 20
+    goal: "Create shared AuthConfig and HTTP middleware interfaces under internal/contracts/auth.go."
+    outputs:
+      - name: interface_tree
+        type: git_tree
+        required: true
+    code_workspace:
+      mode: worktree
+      write_scope: ["internal/contracts/**"]
+    execution:
+      required_capabilities: ["code:go", "git"]
+      min_tier: standard
+      max_retries: 3
+      est_weight: 2.0
+    verification:
+      deterministic:
+        - id: scope-check
+          type: diff_scope
+          allowed_paths: ["internal/contracts/**"]
+        - id: go-vet
+          type: cmd
+          cmd: "go vet ./internal/contracts/..."
+
+  - id: implement-jwt-middleware
+    title: "Implement RS256 JWT Middleware"
+    kind: code
+    priority: 10
+    goal: "Implement RS256 JWT HTTP middleware matching internal/contracts/auth.go."
+    inputs:
+      - name: auth_spec
+        from_node: define-auth-interface
+        artifact: interface_tree
+        type: git_tree
+    outputs:
+      - name: impl_tree
+        type: git_tree
+        required: true
+      - name: summary
+        type: json
+        json_schema:
+          type: object
+          required: [exported_symbols, edge_cases_tested]
+    code_workspace:
+      mode: worktree
+      write_scope: ["internal/auth/**"]
+    execution:
+      required_capabilities: ["code:go", "git"]
+      min_tier: standard
+      max_retries: 3
+      reverify_before_rerun: true
+      est_weight: 3.0
+    verification:
+      deterministic:
+        - id: scope-check
+          type: diff_scope
+          allowed_paths: ["internal/auth/**"]
+        - id: go-test
+          type: cmd
+          cmd: "go test -race ./internal/auth/..."
+          timeout_sec: 120
+        - id: summary-schema
+          type: json_schema
+          target_output: summary
+      semantic:
+        required: true
+        forbid_same_worker: true
+        prefer_different_model: true
+        verifier_capabilities: ["review:go", "review:security"]
+        min_tier: standard
+        rubric: |
+          1. Rejects alg=none and mismatched key algorithms.
+          2. Enforces exp/nbf clock skew <= 30s.
+          3. No secret material logged on auth failure.
+
+  - id: implement-rate-limiter
+    title: "Implement Token-Bucket Rate Limiter"
+    kind: code
+    priority: 10
+    goal: "Implement per-IP token-bucket HTTP rate limiter under internal/ratelimit/."
+    inputs:
+      - name: auth_spec
+        from_node: define-auth-interface
+        artifact: interface_tree
+        type: git_tree
+    outputs:
+      - name: impl_tree
+        type: git_tree
+        required: true
+    code_workspace:
+      mode: worktree
+      write_scope: ["internal/ratelimit/**"]
+    execution:
+      required_capabilities: ["code:go", "git"]
+      min_tier: fast
+      max_retries: 3
+      reverify_before_rerun: true
+      est_weight: 2.0
+    verification:
+      deterministic:
+        - id: scope-check
+          type: diff_scope
+          allowed_paths: ["internal/ratelimit/**"]
+        - id: go-test
+          type: cmd
+          cmd: "go test -race ./internal/ratelimit/..."
+          timeout_sec: 120
+
+  - id: integrate-security
+    title: "Zero-Token Integration Merge"
+    kind: merge
+    priority: 15
+    goal: "Merge JWT middleware and rate limiter branches and run full integration test suite."
+    inputs:
+      - name: jwt
+        from_node: implement-jwt-middleware
+        artifact: impl_tree
+        type: git_tree
+      - name: ratelimit
+        from_node: implement-rate-limiter
+        artifact: impl_tree
+        type: git_tree
+    outputs:
+      - name: merged_tree
+        type: git_tree
+    execution:
+      required_capabilities: ["code:go", "git"]
+      min_tier: standard
+      est_weight: 1.5
+    verification:
+      deterministic:
+        - id: full-test
+          type: cmd
+          cmd: "go test -race ./..."
+          timeout_sec: 180
+      human_gate:
+        required: true
+        prompt: "Review integrated security diff before applying dag-out branch."
