@@ -199,6 +199,18 @@ export interface GraphSnapshot {
   utilization?: UtilizationSummary;
 }
 
+export interface GraphVersionSummary {
+  graph_id: string;
+  version: number;
+  title: string;
+  actor_id?: string;
+  summary?: string;
+  node_count: number;
+  edge_count: number;
+  created_at: number;
+  is_current?: boolean;
+}
+
 export interface WSFrame {
   type: 'snapshot' | 'event' | 'log';
   snapshot?: GraphSnapshot;
