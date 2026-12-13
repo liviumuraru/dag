@@ -18,7 +18,17 @@ import * as yaml from 'js-yaml';
 
 import { DagApiService } from './dag-api.service';
 import { LayoutService } from './layout.service';
-import { Artifact, DagEdge, DagNode, GraphSnapshot, NodeKind, NodeOutput, OnActivePolicy, Tier } from './models';
+import {
+  Artifact,
+  DagEdge,
+  DagNode,
+  GraphSnapshot,
+  GraphVersionSummary,
+  NodeKind,
+  NodeOutput,
+  OnActivePolicy,
+  Tier,
+} from './models';
 
 export interface FlowNodeData {
   node: DagNode;
@@ -137,6 +147,76 @@ export class AppComponent implements OnInit, OnDestroy {
     return (snap.edges ?? []).filter((e) => e.from_node === id || e.to_node === id);
   });
 
+  readonly activeSwarmWorkers = computed(() => {
+    const snap = this.api.latestSnapshot();
+    if (!snap) return [];
+    const now = this.api.nowUnix();
+    const workerMap = this.api.workerById();
+    const byWorker = new Map<
+      string,
+      {
+        worker_id: string;
+        model: string;
+        tier: Tier;
+        capabilities: string[];
+        nodes: string[];
+        roles: string[];
+        claimed_at: number;
+        expires_at: number;
+      }
+    >();
+
+    for (const l of snap.active_leases ?? []) {
+      if (l.status !== 'ACTIVE') continue;
+      if (l.expires_at > 0 && l.expires_at <= now) continue;
+      const w = workerMap.get(l.worker_id);
+      const existing = byWorker.get(l.worker_id);
+      if (existing) {
+        if (!existing.nodes.includes(l.node_id)) existing.nodes.push(l.node_id);
+        if (!existing.roles.includes(l.role)) existing.roles.push(l.role);
+        if (l.claimed_at > 0 && (existing.claimed_at === 0 || l.claimed_at < existing.claimed_at)) {
+          existing.claimed_at = l.claimed_at;
+        }
+        if (l.expires_at > existing.expires_at) {
+          existing.expires_at = l.expires_at;
+        }
+      } else {
+        byWorker.set(l.worker_id, {
+          worker_id: l.worker_id,
+          model: w?.model || l.worker_id,
+          tier: (w?.tier || 'standard') as Tier,
+          capabilities: w?.capabilities ?? [],
+          nodes: [l.node_id],
+          roles: [l.role],
+          claimed_at: l.claimed_at,
+          expires_at: l.expires_at,
+        });
+      }
+    }
+    return Array.from(byWorker.values());
+  });
+
+  readonly versionOptions = computed<GraphVersionSummary[]>(() => {
+    const list = this.api.versions();
+    if (list.length > 0) return list;
+    const latest = this.api.latestSnapshot();
+    if (!latest) return [];
+    return [
+      {
+        graph_id: latest.graph.graph_id,
+        version: latest.graph.version,
+        title: latest.graph.title,
+        node_count: latest.nodes?.length ?? 0,
+        edge_count: latest.edges?.length ?? 0,
+        created_at: latest.graph.updated_at,
+        is_current: true,
+      },
+    ];
+  });
+
+  readonly viewedVersion = computed<number | null>(
+    () => this.api.snapshot()?.graph.version ?? this.api.latestVersion()
+  );
   // Inspector Editor Mode: Form (default) or Advanced YAML
   editorMode = signal<'form' | 'yaml'>('form');
   draft: NodeFormDraft | null = null;
@@ -240,6 +320,10 @@ export class AppComponent implements OnInit, OnDestroy {
   importRepoRoot = '';
   importPlanYaml = '';
 
+  showRestoreModal = signal<boolean>(false);
+  restoreOnActivePolicy: OnActivePolicy = 'PREEMPT';
+  restoreInProgress = signal<boolean>(false);
+
   // Resizable Inspector Drawer state
   readonly inspectorWidth = signal<number>(510);
   readonly isResizingInspector = signal<boolean>(false);
@@ -263,6 +347,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   ngOnInit(): void {
+    void this.api.loadConfig();
     void this.api.loadGraphs();
   }
 
@@ -377,6 +462,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async onCanvasConnect(conn: Connection): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     if (!conn.source || !conn.target || conn.source === conn.target) return;
     await this.api.mutate([
       {
@@ -384,6 +470,71 @@ export class AppComponent implements OnInit, OnDestroy {
         edge: { from: conn.source, to: conn.target, kind: 'ORDER' },
       },
     ]);
+  }
+
+  // --- Graph & Version Selector ---
+
+  onGraphChange(graphId: string): void {
+    this.showRestoreModal.set(false);
+    this.closeInspector();
+    this.api.selectGraph(graphId);
+  }
+
+  async onVersionChange(val: number | string | null): Promise<void> {
+    const ver = val === null || val === '' ? null : Number(val);
+    if (ver !== null && Number.isNaN(ver)) return;
+    await this.api.selectVersion(ver);
+    this.syncInspectorWithSnapshot();
+  }
+
+  returnToLatestVersion(): void {
+    this.showRestoreModal.set(false);
+    this.api.returnToLatest();
+    this.syncInspectorWithSnapshot();
+  }
+
+  openRestoreModal(): void {
+    if (!this.api.isViewingHistorical()) return;
+    this.restoreOnActivePolicy = 'PREEMPT';
+    this.showRestoreModal.set(true);
+  }
+
+  async confirmRestoreVersion(): Promise<void> {
+    const ver = this.api.selectedVersion();
+    if (ver === null || !this.api.isViewingHistorical()) return;
+    this.restoreInProgress.set(true);
+    try {
+      const res = await this.api.restoreVersion(ver, this.restoreOnActivePolicy);
+      if (res) {
+        this.showRestoreModal.set(false);
+        this.syncInspectorWithSnapshot();
+      }
+    } finally {
+      this.restoreInProgress.set(false);
+    }
+  }
+
+  private syncInspectorWithSnapshot(): void {
+    const selId = this.selectedNodeId();
+    if (!selId) return;
+    const node = this.api.snapshot()?.nodes.find((n) => n.node_id === selId) ?? null;
+    if (!node) {
+      this.closeInspector();
+      return;
+    }
+    void this.selectNode(node);
+  }
+
+  formatVersionOption(v: GraphVersionSummary): string {
+    const latestVer = this.api.latestVersion();
+    const isLatest = v.is_current || (latestVer !== null && v.version === latestVer);
+    if (isLatest) {
+      return `v${v.version} (latest)`;
+    }
+    const summary = (v.summary ?? '').trim();
+    if (!summary) return `v${v.version}`;
+    const shortSummary = summary.length > 40 ? summary.slice(0, 39) + '…' : summary;
+    return `v${v.version} — ${shortSummary}`;
   }
 
   async relayout(): Promise<void> {
@@ -676,6 +827,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async saveContract(): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     const n = this.selectedNode();
     if (!n) return;
     let contractObj: Record<string, any>;
@@ -722,6 +874,7 @@ export class AppComponent implements OnInit, OnDestroy {
   // --- Quick Surgery Actions ---
 
   async toggleGraphPause(): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     const snap = this.api.snapshot();
     if (!snap) return;
     const op = snap.graph.paused ? 'RESUME_SUBGRAPH' : 'PAUSE_SUBGRAPH';
@@ -729,11 +882,13 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async toggleNodePause(n: DagNode): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     const op = n.paused ? 'RESUME_SUBGRAPH' : 'PAUSE_SUBGRAPH';
     await this.api.mutate([{ op, node_id: n.node_id }]);
   }
 
   async forceInvalidate(n: DagNode): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     await this.api.mutate(
       [{ op: 'FORCE_INVALIDATE', node_id: n.node_id, reason: 'Manual UI invalidation' }],
       this.onActivePolicy
@@ -741,6 +896,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async escalateTier(n: DagNode): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     await this.api.mutate([{ op: 'ESCALATE_TIER', node_id: n.node_id }]);
     const updated = this.selectedNode();
     if (updated && this.draft) {
@@ -748,20 +904,51 @@ export class AppComponent implements OnInit, OnDestroy {
     }
   }
 
+  async changeNodeTier(n: DagNode, tier: Tier): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
+    if (!tier || tier === n.effective_min_tier) return;
+    await this.api.mutate([{ op: 'ESCALATE_TIER', node_id: n.node_id, target_tier: tier }]);
+    const updated = this.selectedNode();
+    if (updated && updated.node_id === n.node_id && this.draft) {
+      this.draft.effective_min_tier = updated.effective_min_tier;
+    }
+  }
+
+  tierModelName(tier: Tier): string {
+    const cfgModel = this.api.config()?.tier_agents?.[tier]?.model;
+    if (cfgModel) return cfgModel;
+    switch (tier) {
+      case 'frontier':
+        return 'gemini-4-neon-high';
+      case 'standard':
+        return 'gemini-4-neon';
+      default:
+        return 'gemini-4-hydrogen';
+    }
+  }
+
+  tierOptionLabel(tier: Tier): string {
+    return `${tier} · ${this.tierModelName(tier)}`;
+  }
+
   async cancelNode(n: DagNode): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     await this.api.mutate([{ op: 'CANCEL_NODE', node_id: n.node_id }]);
   }
 
   async deleteNode(n: DagNode): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     const res = await this.api.mutate([{ op: 'REMOVE_NODE', node_id: n.node_id }], this.onActivePolicy);
     if (res) this.closeInspector();
   }
 
   async approveGate(n: DagNode): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     await this.api.mutate([{ op: 'APPROVE_GATE', node_id: n.node_id }]);
   }
 
   async rejectGate(n: DagNode): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     await this.api.mutate([
       { op: 'REJECT_GATE', node_id: n.node_id, reason: this.rejectReason || 'Rejected from UI' },
     ]);
@@ -769,6 +956,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async removeEdge(e: DagEdge): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     await this.api.mutate([
       {
         op: 'REMOVE_EDGE',
@@ -786,6 +974,7 @@ export class AppComponent implements OnInit, OnDestroy {
   // --- Split Node Modal (Form + YAML) ---
 
   openSplitModal(n: DagNode): void {
+    if (this.api.isViewingHistorical()) return;
     this.splitCards = [
       {
         id: `${n.node_id}-part1`,
@@ -852,6 +1041,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async confirmSplit(): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     const n = this.selectedNode();
     if (!n) return;
     try {
@@ -884,6 +1074,7 @@ export class AppComponent implements OnInit, OnDestroy {
   // --- Add Node Modal (Form + YAML) ---
 
   openAddNodeModal(): void {
+    if (this.api.isViewingHistorical()) return;
     this.addNodeDraft = this.emptyDraft(`node-${Math.random().toString(36).slice(2, 6)}`);
     this.addNodeCapInput = '';
     this.addNodeScopeInput = '';
@@ -910,6 +1101,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async confirmAddNode(): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     try {
       const contract =
         this.addNodeMode() === 'form'
@@ -925,6 +1117,7 @@ export class AppComponent implements OnInit, OnDestroy {
   // --- Add Edge Modal ---
 
   openAddEdgeModal(): void {
+    if (this.api.isViewingHistorical()) return;
     const nodes = this.api.snapshot()?.nodes ?? [];
     this.newEdgeFrom = nodes[0]?.node_id ?? '';
     this.newEdgeTo = nodes[1]?.node_id ?? '';
@@ -935,6 +1128,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async confirmAddEdge(): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     const res = await this.api.mutate([
       {
         op: 'ADD_EDGE',
@@ -953,6 +1147,7 @@ export class AppComponent implements OnInit, OnDestroy {
   // --- Merge Nodes Modal ---
 
   openMergeModal(): void {
+    if (this.api.isViewingHistorical()) return;
     this.mergeSelection = new Set<string>();
     const sel = this.selectedNodeId();
     if (sel) this.mergeSelection.add(sel);
@@ -970,6 +1165,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async confirmMergeNodes(): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     const targetIds = Array.from(this.mergeSelection);
     if (targetIds.length < 2) {
       this.api.errorMessage.set('Select at least 2 nodes to merge.');
@@ -1008,6 +1204,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async saveGraphSettings(): Promise<void> {
+    if (this.api.isViewingHistorical()) return;
     const bVal = parseFloat(this.graphBudgetDraft);
     const op: Record<string, any> = {
       op: 'EDIT_GRAPH',
@@ -1099,9 +1296,14 @@ export class AppComponent implements OnInit, OnDestroy {
   async loadNodeOutputs(nodeId: string): Promise<void> {
     this.agentOutputLoading.set(true);
     try {
-      let list = await this.api.fetchNodeOutputs(nodeId);
-      if (list.length === 0) {
+      let list: NodeOutput[];
+      if (this.api.isViewingHistorical()) {
         list = (this.api.snapshot()?.outputs ?? []).filter((o) => o.node_id === nodeId);
+      } else {
+        list = await this.api.fetchNodeOutputs(nodeId);
+        if (list.length === 0) {
+          list = (this.api.snapshot()?.outputs ?? []).filter((o) => o.node_id === nodeId);
+        }
       }
       if (this.selectedNodeId() !== nodeId) return;
       this.nodeOutputs.set(list);

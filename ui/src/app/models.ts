@@ -16,6 +16,16 @@ export type NodeState =
 export type Tier = 'fast' | 'standard' | 'frontier';
 export type OnActivePolicy = 'PREEMPT' | 'DRAIN_THEN_RECONCILE' | 'REJECT';
 
+export interface TierAgent {
+  runtime: string;
+  model: string;
+  shadow_usd_per_run: number;
+}
+
+export interface DagConfig {
+  tier_agents: Record<Tier, TierAgent>;
+}
+
 export interface UtilizationSummary {
   total_attempts: number;
   completed_attempts: number;
@@ -197,6 +207,18 @@ export interface GraphSnapshot {
   last_seq: number;
   critical_path: string[];
   utilization?: UtilizationSummary;
+}
+
+export interface GraphVersionSummary {
+  graph_id: string;
+  version: number;
+  title: string;
+  actor_id?: string;
+  summary?: string;
+  node_count: number;
+  edge_count: number;
+  created_at: number;
+  is_current?: boolean;
 }
 
 export interface WSFrame {

@@ -189,6 +189,45 @@ func (c *Client) GetGraph(ctx context.Context, graphID string) (*model.GraphSnap
 	return &snap, nil
 }
 
+func (c *Client) ListGraphVersions(ctx context.Context, graphID string) ([]model.GraphVersionSummary, error) {
+	var out struct {
+		GraphID        string                      `json:"graph_id"`
+		CurrentVersion int64                       `json:"current_version"`
+		Versions       []model.GraphVersionSummary `json:"versions"`
+	}
+	ep := "/v1/graphs/" + url.PathEscape(graphID) + "/versions"
+	if err := c.doJSON(ctx, http.MethodGet, ep, nil, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Versions, nil
+}
+
+func (c *Client) GetGraphVersion(ctx context.Context, graphID string, version int64) (*model.GraphSnapshot, error) {
+	var snap model.GraphSnapshot
+	ep := fmt.Sprintf("/v1/graphs/%s/versions/%d", url.PathEscape(graphID), version)
+	if err := c.doJSON(ctx, http.MethodGet, ep, nil, nil, &snap); err != nil {
+		return nil, err
+	}
+	return &snap, nil
+}
+
+func (c *Client) RestoreGraphVersion(ctx context.Context, graphID string, version int64, actorID string, expectedVersion int64, onActive model.OnActivePolicy) (*model.MutateResult, error) {
+	var res model.MutateResult
+	headers := map[string]string{}
+	if actorID != "" {
+		headers["X-Dag-Actor"] = actorID
+	}
+	req := model.RestoreVersionRequest{
+		ExpectedVersion: expectedVersion,
+		OnActive:        onActive,
+	}
+	ep := fmt.Sprintf("/v1/graphs/%s/versions/%d/restore", url.PathEscape(graphID), version)
+	if err := c.doJSON(ctx, http.MethodPost, ep, req, headers, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 func (c *Client) ApplyPlan(ctx context.Context, graphID, repoRoot, actorID string, plan model.PlanSpec) (*model.MutateResult, error) {
 	body := map[string]any{
 		"repo_root": repoRoot,

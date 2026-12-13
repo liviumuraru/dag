@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -72,6 +73,7 @@ func main() {
 		cmdPlan(&gf),
 		cmdStatus(&gf),
 		cmdInspect(&gf),
+		cmdVersions(&gf),
 		cmdMutate(&gf),
 		cmdSplit(&gf),
 		cmdInvalidate(&gf),
@@ -352,10 +354,17 @@ func cmdPlan(gf *globalFlags) *cobra.Command {
 
 func cmdStatus(gf *globalFlags) *cobra.Command {
 	var graphID string
+	var version int64
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show graph status, nodes, active leases, and workers",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if version < 0 {
+				return model.NewValidationError("--version must be a positive integer")
+			}
+			if version > 0 && graphID == "" {
+				return model.NewValidationError("--graph is required when --version is specified")
+			}
 			rc, err := openRuntime(cmd.Context(), gf, false)
 			if err != nil {
 				return err
@@ -388,10 +397,18 @@ func cmdStatus(gf *globalFlags) *cobra.Command {
 			}
 
 			var snap *model.GraphSnapshot
-			if rc.client != nil {
-				snap, err = rc.client.GetGraph(cmd.Context(), graphID)
+			if version > 0 {
+				if rc.client != nil {
+					snap, err = rc.client.GetGraphVersion(cmd.Context(), graphID, version)
+				} else {
+					snap, err = rc.engine.GetVersionSnapshot(cmd.Context(), graphID, version)
+				}
 			} else {
-				snap, err = rc.engine.GetSnapshot(cmd.Context(), graphID)
+				if rc.client != nil {
+					snap, err = rc.client.GetGraph(cmd.Context(), graphID)
+				} else {
+					snap, err = rc.engine.GetSnapshot(cmd.Context(), graphID)
+				}
 			}
 			if err != nil {
 				return err
@@ -418,6 +435,7 @@ func cmdStatus(gf *globalFlags) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&graphID, "graph", "", "Graph ID (omit to list all graphs)")
+	cmd.Flags().Int64Var(&version, "version", 0, "Optional graph version to inspect (0 = live current)")
 	return cmd
 }
 
@@ -425,11 +443,15 @@ func cmdInspect(gf *globalFlags) *cobra.Command {
 	var graphID, roleFilter string
 	var showOutput bool
 	var attemptFilter int
+	var version int64
 	cmd := &cobra.Command{
 		Use:   "inspect <node-id>",
 		Short: "Inspect a node's contract, artifacts, agent outputs, leases, and last error",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if version < 0 {
+				return model.NewValidationError("--version must be a positive integer")
+			}
 			nodeID := args[0]
 			rc, err := openRuntime(cmd.Context(), gf, false)
 			if err != nil {
@@ -439,7 +461,22 @@ func cmdInspect(gf *globalFlags) *cobra.Command {
 
 			if showOutput {
 				var outputs []model.NodeOutput
-				if rc.client != nil {
+				if version > 0 {
+					var snap *model.GraphSnapshot
+					if rc.client != nil {
+						snap, err = rc.client.GetGraphVersion(cmd.Context(), graphID, version)
+					} else {
+						snap, err = rc.engine.GetVersionSnapshot(cmd.Context(), graphID, version)
+					}
+					if err != nil {
+						return err
+					}
+					for _, o := range snap.Outputs {
+						if o.NodeID == nodeID {
+							outputs = append(outputs, o)
+						}
+					}
+				} else if rc.client != nil {
 					outputs, err = rc.client.ListNodeOutputs(cmd.Context(), graphID, nodeID)
 				} else {
 					outputs, err = rc.engine.ListNodeOutputs(cmd.Context(), graphID, nodeID)
@@ -486,7 +523,13 @@ func cmdInspect(gf *globalFlags) *cobra.Command {
 			}
 
 			var snap *model.GraphSnapshot
-			if rc.client != nil {
+			if version > 0 {
+				if rc.client != nil {
+					snap, err = rc.client.GetGraphVersion(cmd.Context(), graphID, version)
+				} else {
+					snap, err = rc.engine.GetVersionSnapshot(cmd.Context(), graphID, version)
+				}
+			} else if rc.client != nil {
 				snap, err = rc.client.GetGraph(cmd.Context(), graphID)
 			} else {
 				snap, err = rc.engine.GetSnapshot(cmd.Context(), graphID)
@@ -522,10 +565,105 @@ func cmdInspect(gf *globalFlags) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&graphID, "graph", "g1", "Graph ID")
+	cmd.Flags().Int64Var(&version, "version", 0, "Optional graph version to inspect (0 = live current)")
 	cmd.Flags().BoolVar(&showOutput, "output", false, "Print the latest attached full agent output / transcript for this node")
 	cmd.Flags().IntVar(&attemptFilter, "attempt", 0, "Optional attempt number filter when using --output (default: latest)")
 	cmd.Flags().StringVar(&roleFilter, "role", "", "Optional role filter (executor|verifier) when using --output")
 	return cmd
+}
+
+func cmdVersions(gf *globalFlags) *cobra.Command {
+	var graphID string
+	versionsCmd := &cobra.Command{
+		Use:   "versions",
+		Short: "List persisted OCC graph versions or restore a historical version",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			rc, err := openRuntime(cmd.Context(), gf, false)
+			if err != nil {
+				return err
+			}
+			defer rc.Close()
+
+			var versions []model.GraphVersionSummary
+			if rc.client != nil {
+				versions, err = rc.client.ListGraphVersions(cmd.Context(), graphID)
+			} else {
+				versions, err = rc.engine.ListGraphVersions(cmd.Context(), graphID)
+			}
+			if err != nil {
+				return err
+			}
+			var currentVersion int64
+			for _, v := range versions {
+				if v.IsCurrent {
+					currentVersion = v.Version
+					break
+				}
+			}
+			printOutput(gf, map[string]any{
+				"graph_id":        graphID,
+				"current_version": currentVersion,
+				"versions":        versions,
+			}, func() {
+				tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+				fmt.Fprintln(tw, "VERSION\tCURRENT\tTITLE\tNODES\tEDGES\tACTOR\tSUMMARY\tCREATED_AT")
+				for _, v := range versions {
+					cur := ""
+					if v.IsCurrent {
+						cur = "*"
+					}
+					ts := ""
+					if v.CreatedAt > 0 {
+						ts = time.Unix(v.CreatedAt, 0).UTC().Format(time.RFC3339)
+					}
+					fmt.Fprintf(tw, "v%d\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
+						v.Version, cur, v.Title, v.NodeCount, v.EdgeCount, v.ActorID, v.Summary, ts)
+				}
+				_ = tw.Flush()
+			})
+			return nil
+		},
+	}
+	versionsCmd.PersistentFlags().StringVar(&graphID, "graph", "g1", "Graph ID")
+
+	var expectedVersion int64
+	var onActive string
+	restoreCmd := &cobra.Command{
+		Use:   "restore <version>",
+		Short: "Atomically restore a historical graph version as a new vN+1 version",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			targetVer, err := strconv.ParseInt(args[0], 10, 64)
+			if err != nil || targetVer <= 0 {
+				return model.NewValidationError("invalid target version %q: must be a positive integer", args[0])
+			}
+			rc, err := openRuntime(cmd.Context(), gf, false)
+			if err != nil {
+				return err
+			}
+			defer rc.Close()
+
+			var res *model.MutateResult
+			if rc.client != nil {
+				res, err = rc.client.RestoreGraphVersion(cmd.Context(), graphID, targetVer, "cli", expectedVersion, model.OnActivePolicy(onActive))
+			} else {
+				res, err = rc.engine.RestoreGraphVersion(cmd.Context(), graphID, targetVer, "cli", expectedVersion, model.OnActivePolicy(onActive))
+			}
+			if err != nil {
+				return err
+			}
+			printOutput(gf, res, func() {
+				fmt.Printf("Restored graph %q from v%d -> version %d (events=%d, preempted=%d)\n",
+					res.GraphID, targetVer, res.NewVersion, res.EventsEmitted, len(res.PreemptedNodes))
+			})
+			return nil
+		},
+	}
+	restoreCmd.Flags().Int64Var(&expectedVersion, "expected-version", 0, "Expected current graph version for OCC")
+	restoreCmd.Flags().StringVar(&onActive, "on-active", "PREEMPT", "Policy for active nodes: PREEMPT|DRAIN_THEN_RECONCILE|REJECT")
+	versionsCmd.AddCommand(restoreCmd)
+
+	return versionsCmd
 }
 
 func cmdMutate(gf *globalFlags) *cobra.Command {
