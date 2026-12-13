@@ -9,6 +9,9 @@ import (
 	"github.com/liviumuraru/dag/internal/model"
 )
 
+// DefaultServePort is the default TCP port for `dag serve` and MCP server discovery.
+const DefaultServePort = 7474
+
 // TierAgent defines the default agent runtime, model, and estimated shadow USD per run for a tier.
 type TierAgent struct {
 	Runtime         string  `json:"runtime"`
@@ -18,13 +21,15 @@ type TierAgent struct {
 
 // Config is persisted in <dataDir>/config.json.
 type Config struct {
+	ServePort  int                  `json:"serve_port,omitempty"`
 	TierAgents map[string]TierAgent `json:"tier_agents"`
 }
 
-// DefaultConfig returns sensible default tier-to-agent mappings.
+// DefaultConfig returns sensible default tier-to-agent mappings and serve port.
 func DefaultConfig() *Config {
 	rates := model.DefaultTierShadowRates()
 	return &Config{
+		ServePort: DefaultServePort,
 		TierAgents: map[string]TierAgent{
 			string(model.TierFast): {
 				Runtime:         "agy",
@@ -67,6 +72,9 @@ func Load(dataDir string) (*Config, error) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	if cfg.ServePort <= 0 {
+		cfg.ServePort = DefaultServePort
+	}
 	if cfg.TierAgents == nil {
 		cfg.TierAgents = make(map[string]TierAgent)
 	}
@@ -94,6 +102,12 @@ func Load(dataDir string) (*Config, error) {
 func Save(dataDir string, cfg *Config) error {
 	if cfg == nil {
 		cfg = DefaultConfig()
+	}
+	if cfg.ServePort < 0 || cfg.ServePort > 65535 {
+		return model.NewValidationError("serve_port %d out of range (0..65535)", cfg.ServePort)
+	}
+	if cfg.ServePort == 0 {
+		cfg.ServePort = DefaultServePort
 	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
