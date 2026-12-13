@@ -6,6 +6,7 @@ import {
   DagEvent,
   Graph,
   GraphSnapshot,
+  GraphVersionSummary,
   MutateResult,
   NodeOutput,
   OnActivePolicy,
@@ -25,7 +26,27 @@ export class DagApiService {
   readonly graphs = signal<Graph[]>([]);
   readonly config = signal<DagConfig | null>(null);
   readonly selectedGraphId = signal<string>('');
-  readonly snapshot = signal<GraphSnapshot | null>(null);
+  readonly versions = signal<GraphVersionSummary[]>([]);
+  readonly selectedVersion = signal<number | null>(null); // null = follow live latest
+  readonly latestSnapshot = signal<GraphSnapshot | null>(null);
+  readonly historicalSnapshot = signal<GraphSnapshot | null>(null);
+  readonly loadingVersion = signal<boolean>(false);
+
+  readonly latestVersion = computed<number | null>(
+    () => this.latestSnapshot()?.graph.version ?? null
+  );
+
+  readonly isViewingHistorical = computed<boolean>(
+    () =>
+      this.selectedVersion() !== null &&
+      this.latestVersion() !== null &&
+      this.selectedVersion() !== this.latestVersion()
+  );
+
+  readonly snapshot = computed<GraphSnapshot | null>(() =>
+    this.isViewingHistorical() ? this.historicalSnapshot() : this.latestSnapshot()
+  );
+
   readonly events = signal<DagEvent[]>([]);
   readonly connected = signal<boolean>(false);
   readonly lastSeq = signal<number>(0);
@@ -90,21 +111,119 @@ export class DagApiService {
   selectGraph(graphId: string): void {
     if (!graphId) return;
     this.selectedGraphId.set(graphId);
+    this.selectedVersion.set(null);
+    this.historicalSnapshot.set(null);
+    this.latestSnapshot.set(null);
+    this.versions.set([]);
     this.events.set([]);
     this.liveLogsByNode.set({});
     this.lastSeq.set(0);
     this.connectStream(graphId, 0);
+    void this.loadVersions(graphId);
+  }
+
+  async loadVersions(graphId: string): Promise<void> {
+    if (!graphId) return;
+    try {
+      const res = await firstValueFrom(
+        this.http.get<{
+          graph_id: string;
+          current_version: number;
+          versions: GraphVersionSummary[];
+        }>(`${this.baseUrl}/v1/graphs/${encodeURIComponent(graphId)}/versions`)
+      );
+      if (this.selectedGraphId() !== graphId) return;
+      const list = [...(res.versions ?? [])].sort((a, b) => b.version - a.version);
+      this.versions.set(list);
+    } catch {
+      // Keep existing versions list if the endpoint is unavailable or errors transiently
+    }
+  }
+
+  async selectVersion(version: number | null): Promise<void> {
+    const gid = this.selectedGraphId();
+    if (!gid) return;
+    const latest = this.latestVersion();
+    if (version === null || (latest !== null && version === latest)) {
+      this.returnToLatest();
+      return;
+    }
+    this.errorMessage.set('');
+    this.loadingVersion.set(true);
+    try {
+      const snap = await firstValueFrom(
+        this.http.get<GraphSnapshot>(
+          `${this.baseUrl}/v1/graphs/${encodeURIComponent(gid)}/versions/${version}`
+        )
+      );
+      if (this.selectedGraphId() !== gid) return;
+      this.historicalSnapshot.set(snap);
+      this.selectedVersion.set(version);
+    } catch (err: any) {
+      this.errorMessage.set(
+        err?.error?.message ?? err?.error?.error ?? err?.message ?? `Failed to load v${version}`
+      );
+    } finally {
+      this.loadingVersion.set(false);
+    }
+  }
+
+  returnToLatest(): void {
+    this.selectedVersion.set(null);
+    this.historicalSnapshot.set(null);
+  }
+
+  async restoreVersion(
+    version: number,
+    onActive: OnActivePolicy = 'PREEMPT'
+  ): Promise<MutateResult | null> {
+    const latest = this.latestSnapshot();
+    if (!latest) return null;
+    const gid = latest.graph.graph_id;
+    this.errorMessage.set('');
+    try {
+      const res = await firstValueFrom(
+        this.http.post<MutateResult>(
+          `${this.baseUrl}/v1/graphs/${encodeURIComponent(gid)}/versions/${version}/restore`,
+          {
+            expected_version: latest.graph.version,
+            on_active: onActive,
+          },
+          { headers: { 'X-Dag-Actor': 'human:ui' } }
+        )
+      );
+      this.returnToLatest();
+      await Promise.all([this.refreshSnapshot(), this.loadVersions(gid)]);
+      this.statusMessage.set(
+        `Restored v${version} as v${res.new_version}` +
+          (res.staled_nodes?.length ? ` · STALE: ${res.staled_nodes.join(', ')}` : '') +
+          (res.preempted_nodes?.length ? ` · Preempted: ${res.preempted_nodes.join(', ')}` : '')
+      );
+      return res;
+    } catch (err: any) {
+      const msg = err?.error?.message ?? err?.error?.error ?? err?.message ?? 'Restore failed';
+      this.errorMessage.set(msg);
+      if (err?.status === 409) {
+        await Promise.all([this.refreshSnapshot(), this.loadVersions(gid)]);
+      }
+      return null;
+    }
   }
 
   async refreshSnapshot(): Promise<void> {
     const gid = this.selectedGraphId();
     if (!gid) return;
     try {
+      const prevVersion = this.latestSnapshot()?.graph.version ?? null;
       const snap = await firstValueFrom(
         this.http.get<GraphSnapshot>(`${this.baseUrl}/v1/graphs/${encodeURIComponent(gid)}`)
       );
-      this.snapshot.set(snap);
+      if (this.selectedGraphId() !== gid) return;
+      this.latestSnapshot.set(snap);
       this.lastSeq.set(snap.last_seq ?? 0);
+      if (prevVersion !== snap.graph.version || this.versions().length === 0) {
+        void this.loadVersions(gid);
+      }
     } catch (err: any) {
       this.errorMessage.set(err?.error?.error ?? err?.message ?? 'Refresh failed');
     }
@@ -128,11 +247,19 @@ export class DagApiService {
       try {
         const frame: WSFrame = JSON.parse(evt.data);
         if (frame.type === 'snapshot' && frame.snapshot) {
-          this.snapshot.set(frame.snapshot);
+          const prevVersion = this.latestSnapshot()?.graph.version ?? null;
+          this.latestSnapshot.set(frame.snapshot);
           this.lastSeq.set(frame.snapshot.last_seq ?? 0);
+          if (prevVersion !== frame.snapshot.graph.version || this.versions().length === 0) {
+            void this.loadVersions(graphId);
+          }
         } else if (frame.type === 'event' && frame.event) {
           this.lastSeq.set(Math.max(this.lastSeq(), frame.event.seq));
           this.events.update((prev) => [frame.event!, ...prev].slice(0, 100));
+          const curVer = this.latestSnapshot()?.graph.version ?? 0;
+          if (frame.event.graph_version > curVer) {
+            void this.loadVersions(graphId);
+          }
           // Fetch fresh consistent projection snapshot on event delta
           void this.refreshSnapshot();
         } else if (frame.type === 'log' && frame.log) {
@@ -176,7 +303,13 @@ export class DagApiService {
   }
 
   async mutate(operations: any[], onActive: OnActivePolicy = 'PREEMPT'): Promise<MutateResult | null> {
-    const snap = this.snapshot();
+    if (this.isViewingHistorical()) {
+      this.errorMessage.set(
+        'Cannot mutate while viewing a historical version. Return to Latest or restore this version first.'
+      );
+      return null;
+    }
+    const snap = this.latestSnapshot();
     if (!snap) return null;
     this.errorMessage.set('');
     try {
@@ -196,13 +329,13 @@ export class DagApiService {
           (res.staled_nodes?.length ? ` · STALE: ${res.staled_nodes.join(', ')}` : '') +
           (res.preempted_nodes?.length ? ` · Preempted: ${res.preempted_nodes.join(', ')}` : '')
       );
-      await this.refreshSnapshot();
+      await Promise.all([this.refreshSnapshot(), this.loadVersions(snap.graph.graph_id)]);
       return res;
     } catch (err: any) {
       const msg = err?.error?.message ?? err?.error?.error ?? err?.message ?? 'Mutation failed';
       this.errorMessage.set(msg);
       if (err?.status === 409) {
-        await this.refreshSnapshot();
+        await Promise.all([this.refreshSnapshot(), this.loadVersions(snap.graph.graph_id)]);
       }
       return null;
     }
@@ -252,6 +385,7 @@ export class DagApiService {
       );
       await this.loadGraphs();
       this.selectGraph(graphId);
+      await this.loadVersions(graphId);
       return res;
     } catch (err: any) {
       this.errorMessage.set(err?.error?.error ?? err?.message ?? 'Apply plan failed');
@@ -260,6 +394,10 @@ export class DagApiService {
   }
 
   async gitApply(branch?: string): Promise<void> {
+    if (this.isViewingHistorical()) {
+      this.errorMessage.set('Return to the latest version before running Git Apply.');
+      return;
+    }
     const gid = this.selectedGraphId();
     if (!gid) return;
     this.errorMessage.set('');

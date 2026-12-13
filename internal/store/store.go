@@ -18,6 +18,8 @@ type Store interface {
 type ReadTx interface {
 	GetGraph(ctx context.Context, graphID string) (*model.Graph, error)
 	ListGraphs(ctx context.Context) ([]model.Graph, error)
+	ListGraphVersions(ctx context.Context, graphID string) ([]model.GraphVersionSummary, error)
+	GetGraphVersion(ctx context.Context, graphID string, version int64) (*model.GraphVersionRecord, error)
 
 	GetNode(ctx context.Context, graphID, nodeID string) (*model.Node, error)
 	ListNodes(ctx context.Context, graphID string) ([]model.Node, error)
@@ -50,6 +52,7 @@ type Tx interface {
 
 	CreateGraph(ctx context.Context, g model.Graph) error
 	UpdateGraph(ctx context.Context, g model.Graph) error
+	SaveGraphVersion(ctx context.Context, rec model.GraphVersionRecord) error
 
 	UpsertNode(ctx context.Context, n model.Node) error
 	DeleteNode(ctx context.Context, graphID, nodeID string) error

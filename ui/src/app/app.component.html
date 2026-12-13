@@ -13,7 +13,7 @@
       <select
         class="bg-slate-800 border border-slate-700 rounded px-2.5 py-1 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500 max-w-[220px]"
         [ngModel]="api.selectedGraphId()"
-        (ngModelChange)="api.selectGraph($event)"
+        (ngModelChange)="onGraphChange($event)"
       >
         @if (api.graphs().length === 0) {
           <option value="">No graphs yet</option>
@@ -24,12 +24,23 @@
       </select>
 
       @if (api.snapshot(); as snap) {
-        <span
-          class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-xs text-cyan-300"
-          matTooltip="Graph OCC version (prevents conflicting concurrent edits)"
+        <!-- Dataset Version Selector -->
+        <select
+          class="rounded px-2 py-1 text-xs font-mono border focus:outline-none max-w-[240px] transition"
+          [ngClass]="
+            api.isViewingHistorical()
+              ? 'bg-amber-950/70 border-amber-500/70 text-amber-200 focus:border-amber-400'
+              : 'bg-slate-800 border-slate-700 text-cyan-300 focus:border-cyan-500'
+          "
+          matTooltip="Dataset OCC version selector — switch versions to inspect historical snapshots read-only or restore an older version"
+          [disabled]="api.loadingVersion()"
+          [ngModel]="viewedVersion()"
+          (ngModelChange)="onVersionChange($event)"
         >
-          v{{ snap.graph.version }}
-        </span>
+          @for (v of versionOptions(); track v.version) {
+            <option [ngValue]="v.version">{{ formatVersionOption(v) }}</option>
+          }
+        </select>
         <span
           class="flex items-center gap-1.5 text-xs font-mono"
           [class.text-emerald-400]="api.connected()"
@@ -81,26 +92,30 @@
           }
         </button>
         <button
-          class="px-2.5 py-1 rounded text-xs font-medium border border-slate-700 bg-slate-800 hover:bg-slate-700 transition"
+          class="px-2.5 py-1 rounded text-xs font-medium border border-slate-700 bg-slate-800 hover:bg-slate-700 transition disabled:opacity-40 disabled:cursor-not-allowed"
+          [disabled]="api.isViewingHistorical()"
           (click)="toggleGraphPause()"
         >
           {{ snap.graph.paused ? 'Resume' : 'Pause' }}
         </button>
         <button
-          class="px-2.5 py-1 rounded text-xs font-medium border border-cyan-600/50 bg-cyan-600/20 text-cyan-200 hover:bg-cyan-600/30 transition"
+          class="px-2.5 py-1 rounded text-xs font-medium border border-cyan-600/50 bg-cyan-600/20 text-cyan-200 hover:bg-cyan-600/30 transition disabled:opacity-40 disabled:cursor-not-allowed"
+          [disabled]="api.isViewingHistorical()"
           (click)="openAddNodeModal()"
         >
           + Node
         </button>
         <button
-          class="px-2.5 py-1 rounded text-xs font-medium border border-indigo-500/50 bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 transition"
+          class="px-2.5 py-1 rounded text-xs font-medium border border-indigo-500/50 bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 transition disabled:opacity-40 disabled:cursor-not-allowed"
+          [disabled]="api.isViewingHistorical()"
           matTooltip="Add edge (or drag from any node's right handle to another node's left handle)"
           (click)="openAddEdgeModal()"
         >
           + Edge
         </button>
         <button
-          class="px-2.5 py-1 rounded text-xs font-medium border border-violet-500/50 bg-violet-500/20 text-violet-200 hover:bg-violet-500/30 transition"
+          class="px-2.5 py-1 rounded text-xs font-medium border border-violet-500/50 bg-violet-500/20 text-violet-200 hover:bg-violet-500/30 transition disabled:opacity-40 disabled:cursor-not-allowed"
+          [disabled]="api.isViewingHistorical()"
           matTooltip="Convex-checked merge of 2+ nodes into one"
           (click)="openMergeModal()"
         >
@@ -108,7 +123,8 @@
         </button>
         @if (snap.graph.repo_root) {
           <button
-            class="px-2.5 py-1 rounded text-xs font-medium border border-emerald-600/50 bg-emerald-600/20 text-emerald-200 hover:bg-emerald-600/30 transition"
+            class="px-2.5 py-1 rounded text-xs font-medium border border-emerald-600/50 bg-emerald-600/20 text-emerald-200 hover:bg-emerald-600/30 transition disabled:opacity-40 disabled:cursor-not-allowed"
+            [disabled]="api.isViewingHistorical()"
             matTooltip="Fast-forward / merge verified refs/heads/dag-out branch into repo HEAD"
             (click)="api.gitApply()"
           >
@@ -138,6 +154,35 @@
       </button>
     </div>
   </header>
+
+  <!-- Historical Version Read-Only Banner -->
+  @if (api.isViewingHistorical()) {
+    <div class="px-4 py-1.5 text-xs font-mono flex flex-wrap items-center justify-between gap-2 border-b bg-amber-950/70 border-amber-500/50 text-amber-200">
+      <div class="flex items-center gap-2">
+        <span class="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200 text-[10px] font-semibold uppercase">
+          Read-Only
+        </span>
+        <span>
+          Viewing historical snapshot <strong>v{{ api.selectedVersion() }}</strong>
+          (latest is <strong>v{{ api.latestVersion() }}</strong>) — read-only
+        </span>
+      </div>
+      <div class="flex items-center gap-2">
+        <button
+          class="px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition"
+          (click)="openRestoreModal()"
+        >
+          Restore v{{ api.selectedVersion() }} as v{{ (api.latestVersion() ?? 0) + 1 }}
+        </button>
+        <button
+          class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-amber-500/40 text-amber-100 text-xs transition"
+          (click)="returnToLatestVersion()"
+        >
+          Return to Latest (v{{ api.latestVersion() }})
+        </button>
+      </div>
+    </div>
+  }
 
   <!-- Toast Banner -->
   @if (api.errorMessage() || api.statusMessage()) {
@@ -234,9 +279,10 @@
                 <div class="flex items-center justify-between gap-1 text-[10px] font-mono">
                   <div class="flex items-center gap-1 min-w-0">
                     <select
-                      class="px-1 py-0.5 rounded border border-slate-700/80 text-[10px] font-mono cursor-pointer focus:outline-none focus:border-cyan-400 max-w-[146px] truncate"
+                      class="px-1 py-0.5 rounded border border-slate-700/80 text-[10px] font-mono cursor-pointer focus:outline-none focus:border-cyan-400 max-w-[146px] truncate disabled:opacity-60 disabled:cursor-not-allowed"
                       [ngClass]="tierClass(d.node.effective_min_tier)"
-                      [matTooltip]="'Model tier: ' + tierOptionLabel(d.node.effective_min_tier) + ' (click to switch)'"
+                      [matTooltip]="api.isViewingHistorical() ? 'Historical snapshot (read-only)' : 'Model tier: ' + tierOptionLabel(d.node.effective_min_tier) + ' (click to switch)'"
+                      [disabled]="api.isViewingHistorical()"
                       [ngModel]="d.node.effective_min_tier"
                       (ngModelChange)="changeNodeTier(d.node, $event)"
                       (click)="$event.stopPropagation()"
@@ -307,9 +353,10 @@
               <label class="inline-flex items-center gap-1">
                 <span class="text-slate-500">Tier:</span>
                 <select
-                  class="px-1.5 py-0.5 rounded border border-slate-700 text-[10px] font-mono cursor-pointer focus:outline-none focus:border-cyan-400"
+                  class="px-1.5 py-0.5 rounded border border-slate-700 text-[10px] font-mono cursor-pointer focus:outline-none focus:border-cyan-400 disabled:opacity-60 disabled:cursor-not-allowed"
                   [ngClass]="tierClass(n.effective_min_tier)"
-                  [matTooltip]="'Switch effective model tier immediately'"
+                  [matTooltip]="api.isViewingHistorical() ? 'Historical snapshot (read-only)' : 'Switch effective model tier immediately'"
+                  [disabled]="api.isViewingHistorical()"
                   [ngModel]="n.effective_min_tier"
                   (ngModelChange)="changeNodeTier(n, $event)"
                 >
@@ -335,22 +382,46 @@
 
         <!-- Node Surgery Actions -->
         <div class="p-2.5 border-b border-slate-800 bg-slate-900/70 flex flex-wrap gap-1.5">
-          <button class="px-2 py-1 rounded text-[11px] font-mono bg-slate-800 hover:bg-slate-700 border border-slate-700" (click)="toggleNodePause(n)">
+          <button
+            class="px-2 py-1 rounded text-[11px] font-mono bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-40 disabled:cursor-not-allowed"
+            [disabled]="api.isViewingHistorical()"
+            (click)="toggleNodePause(n)"
+          >
             {{ n.paused ? 'Resume' : 'Pause' }}
           </button>
-          <button class="px-2 py-1 rounded text-[11px] font-mono bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40" (click)="forceInvalidate(n)">
+          <button
+            class="px-2 py-1 rounded text-[11px] font-mono bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 disabled:opacity-40 disabled:cursor-not-allowed"
+            [disabled]="api.isViewingHistorical()"
+            (click)="forceInvalidate(n)"
+          >
             Force STALE
           </button>
-          <button class="px-2 py-1 rounded text-[11px] font-mono bg-fuchsia-500/20 hover:bg-fuchsia-500/30 text-fuchsia-200 border border-fuchsia-500/40" (click)="escalateTier(n)">
+          <button
+            class="px-2 py-1 rounded text-[11px] font-mono bg-fuchsia-500/20 hover:bg-fuchsia-500/30 text-fuchsia-200 border border-fuchsia-500/40 disabled:opacity-40 disabled:cursor-not-allowed"
+            [disabled]="api.isViewingHistorical()"
+            (click)="escalateTier(n)"
+          >
             Escalate Tier
           </button>
-          <button class="px-2 py-1 rounded text-[11px] font-mono bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/40" (click)="openSplitModal(n)">
+          <button
+            class="px-2 py-1 rounded text-[11px] font-mono bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/40 disabled:opacity-40 disabled:cursor-not-allowed"
+            [disabled]="api.isViewingHistorical()"
+            (click)="openSplitModal(n)"
+          >
             Split Node
           </button>
-          <button class="px-2 py-1 rounded text-[11px] font-mono bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700" (click)="cancelNode(n)">
+          <button
+            class="px-2 py-1 rounded text-[11px] font-mono bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 disabled:opacity-40 disabled:cursor-not-allowed"
+            [disabled]="api.isViewingHistorical()"
+            (click)="cancelNode(n)"
+          >
             Cancel
           </button>
-          <button class="px-2 py-1 rounded text-[11px] font-mono bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/40 ml-auto" (click)="deleteNode(n)">
+          <button
+            class="px-2 py-1 rounded text-[11px] font-mono bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/40 ml-auto disabled:opacity-40 disabled:cursor-not-allowed"
+            [disabled]="api.isViewingHistorical()"
+            (click)="deleteNode(n)"
+          >
             Delete
           </button>
         </div>
@@ -365,15 +436,24 @@
               }
             </div>
             <div class="flex gap-2">
-              <button class="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white" (click)="approveGate(n)">
+              <button
+                class="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white disabled:opacity-40 disabled:cursor-not-allowed"
+                [disabled]="api.isViewingHistorical()"
+                (click)="approveGate(n)"
+              >
                 Approve Gate
               </button>
               <input
-                class="flex-1 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-100"
+                class="flex-1 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-100 disabled:opacity-50"
                 placeholder="Rejection reason..."
+                [disabled]="api.isViewingHistorical()"
                 [(ngModel)]="rejectReason"
               />
-              <button class="px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 text-xs font-medium text-white" (click)="rejectGate(n)">
+              <button
+                class="px-3 py-1 rounded bg-rose-600 hover:bg-rose-500 text-xs font-medium text-white disabled:opacity-40 disabled:cursor-not-allowed"
+                [disabled]="api.isViewingHistorical()"
+                (click)="rejectGate(n)"
+              >
                 Reject
               </button>
             </div>
@@ -408,9 +488,15 @@
                 </div>
 
                 <div class="flex items-center gap-1.5">
+                  @if (api.isViewingHistorical()) {
+                    <span class="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 text-[10px] font-mono">
+                      read-only
+                    </span>
+                  }
                   <select
-                    class="bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-[11px] font-mono text-slate-200"
+                    class="bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-[11px] font-mono text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed"
                     matTooltip="Policy if this node (or a descendant) is currently RUNNING"
+                    [disabled]="api.isViewingHistorical()"
                     [(ngModel)]="onActivePolicy"
                   >
                     <option value="PREEMPT">PREEMPT</option>
@@ -418,7 +504,8 @@
                     <option value="REJECT">REJECT</option>
                   </select>
                   <button
-                    class="px-3 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white"
+                    class="px-3 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white disabled:opacity-40 disabled:cursor-not-allowed"
+                    [disabled]="api.isViewingHistorical()"
                     (click)="saveContract()"
                   >
                     Save
@@ -428,6 +515,7 @@
 
               <div class="flex-1 min-h-0 overflow-y-auto px-3 pb-3 pt-0 flex flex-col gap-2.5">
               @if (editorMode() === 'form' && draft) {
+                <fieldset [disabled]="api.isViewingHistorical()" class="space-y-2.5 disabled:opacity-80">
                 <!-- 1. Identity & Routing -->
                 <div class="space-y-2">
                   <div class="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Identity & Routing</div>
@@ -711,10 +799,12 @@
                     }
                   </div>
                 </div>
+                </fieldset>
               } @else {
                 <!-- Advanced YAML Mode -->
                 <textarea
                   class="w-full h-[380px] bg-slate-950 border border-slate-800 rounded p-2.5 font-mono text-[11px] text-slate-200 focus:outline-none focus:border-cyan-500"
+                  [readonly]="api.isViewingHistorical()"
                   [(ngModel)]="contractYaml"
                   spellcheck="false"
                 ></textarea>
@@ -729,7 +819,13 @@
                 @for (e of selectedNodeEdges(); track $index) {
                   <div class="flex items-center justify-between text-[11px] font-mono bg-slate-950 border border-slate-800 rounded px-2 py-1 mb-1">
                     <span>{{ e.from_node }} → {{ e.to_node }} <span class="text-slate-500">({{ e.edge_kind }})</span></span>
-                    <button class="text-rose-400 hover:text-rose-300" (click)="removeEdge(e)">remove</button>
+                    <button
+                      class="text-rose-400 hover:text-rose-300 disabled:opacity-40 disabled:cursor-not-allowed"
+                      [disabled]="api.isViewingHistorical()"
+                      (click)="removeEdge(e)"
+                    >
+                      remove
+                    </button>
                   </div>
                 }
               </div>
@@ -1280,18 +1376,39 @@
         }
 
         <div class="space-y-2 text-xs">
+          @if (api.isViewingHistorical()) {
+            <div class="text-[11px] font-mono text-amber-300 bg-amber-950/50 border border-amber-500/40 rounded px-2.5 py-1.5">
+              Viewing historical snapshot v{{ api.selectedVersion() }} — graph settings are read-only.
+            </div>
+          }
           <div>
             <label class="block text-slate-400 mb-1">Graph Title</label>
-            <input class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5" [(ngModel)]="graphTitleDraft" />
+            <input
+              class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 disabled:opacity-50"
+              [disabled]="api.isViewingHistorical()"
+              [(ngModel)]="graphTitleDraft"
+            />
           </div>
           <div>
             <label class="block text-slate-400 mb-1">Budget Cap (USD — leave empty for unlimited)</label>
-            <input type="text" class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 font-mono" [(ngModel)]="graphBudgetDraft" placeholder="e.g. 5.00" />
+            <input
+              type="text"
+              class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5 font-mono disabled:opacity-50"
+              [disabled]="api.isViewingHistorical()"
+              [(ngModel)]="graphBudgetDraft"
+              placeholder="e.g. 5.00"
+            />
           </div>
         </div>
         <div class="flex justify-end gap-2">
-          <button class="px-3 py-1.5 rounded bg-slate-800 text-xs" (click)="showGraphSettingsModal.set(false)">Cancel</button>
-          <button class="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white" (click)="saveGraphSettings()">Save</button>
+          <button class="px-3 py-1.5 rounded bg-slate-800 text-xs" (click)="showGraphSettingsModal.set(false)">Close</button>
+          <button
+            class="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white disabled:opacity-40 disabled:cursor-not-allowed"
+            [disabled]="api.isViewingHistorical()"
+            (click)="saveGraphSettings()"
+          >
+            Save
+          </button>
         </div>
       </div>
     </div>
@@ -1328,6 +1445,55 @@
     </div>
   }
 
+  <!-- RESTORE VERSION CONFIRMATION MODAL -->
+  @if (showRestoreModal()) {
+    <div class="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4" (click)="showRestoreModal.set(false)">
+      <div class="bg-slate-900 border border-amber-500/50 rounded-lg w-full max-w-md p-4 space-y-3 shadow-2xl select-text" (click)="$event.stopPropagation()">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-amber-300">
+            Restore v{{ api.selectedVersion() }} as v{{ (api.latestVersion() ?? 0) + 1 }}
+          </h3>
+          <button class="text-slate-400 hover:text-white" (click)="showRestoreModal.set(false)">✕</button>
+        </div>
+
+        <p class="text-xs text-slate-300 leading-relaxed">
+          Restore the DAG topology and node contracts from <span class="font-mono text-amber-200">v{{ api.selectedVersion() }}</span>
+          into a new OCC version <span class="font-mono text-cyan-300">v{{ (api.latestVersion() ?? 0) + 1 }}</span>.
+          This is non-destructive: <span class="font-mono text-slate-200">v{{ api.latestVersion() }}</span> remains preserved in version history.
+        </p>
+
+        <div class="space-y-1 text-xs">
+          <label class="block text-slate-400 font-medium">Policy for Active / Running Nodes (`on_active`)</label>
+          <select
+            class="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+            [(ngModel)]="restoreOnActivePolicy"
+          >
+            <option value="PREEMPT">PREEMPT — revoke conflicting active leases immediately</option>
+            <option value="DRAIN_THEN_RECONCILE">DRAIN_THEN_RECONCILE — let active leases finish, then reconcile</option>
+            <option value="REJECT">REJECT — abort restore if any impacted node is currently active</option>
+          </select>
+        </div>
+
+        <div class="flex justify-end gap-2 pt-1">
+          <button
+            class="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
+            [disabled]="restoreInProgress()"
+            (click)="showRestoreModal.set(false)"
+          >
+            Cancel
+          </button>
+          <button
+            class="px-3 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-slate-950 disabled:opacity-50"
+            [disabled]="restoreInProgress()"
+            (click)="confirmRestoreVersion()"
+          >
+            {{ restoreInProgress() ? 'Restoring...' : 'Restore v' + api.selectedVersion() + ' as v' + ((api.latestVersion() ?? 0) + 1) }}
+          </button>
+        </div>
+      </div>
+    </div>
+  }
+
   <!-- LEGEND MODAL -->
   @if (showLegendModal()) {
     <div class="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4" (click)="showLegendModal.set(false)">
@@ -1344,7 +1510,7 @@
             <div><span class="font-mono text-teal-300">fast</span> / <span class="font-mono text-cyan-300">standard</span> / <span class="font-mono text-fuchsia-300">frontier</span> — Min model tier</div>
             <div><span class="font-mono text-slate-300">code / generic / merge / gate</span> — Execution kind</div>
             <div><span class="font-mono text-amber-300">⏸</span> — Paused (workers skip this node)</div>
-            <div><span class="font-mono text-cyan-300">v12</span> — Graph OCC version</div>
+            <div><span class="font-mono text-cyan-300">vN</span> — Dataset OCC Version Selector: switch versions to inspect historical snapshots read-only or restore an older version as v(N+1)</div>
             <div><span class="font-mono text-slate-300">seq #</span> — Event log sequence number</div>
           </div>
           <div class="space-y-1.5">
