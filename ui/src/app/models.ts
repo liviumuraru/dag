@@ -16,6 +16,16 @@ export type NodeState =
 export type Tier = 'fast' | 'standard' | 'frontier';
 export type OnActivePolicy = 'PREEMPT' | 'DRAIN_THEN_RECONCILE' | 'REJECT';
 
+export interface TierAgent {
+  runtime: string;
+  model: string;
+  shadow_usd_per_run: number;
+}
+
+export interface DagConfig {
+  tier_agents: Record<Tier, TierAgent>;
+}
+
 export interface UtilizationSummary {
   total_attempts: number;
   completed_attempts: number;

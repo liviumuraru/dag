@@ -2,6 +2,7 @@ import { Injectable, signal, computed, inject } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
 import {
+  DagConfig,
   DagEvent,
   Graph,
   GraphSnapshot,
@@ -22,6 +23,7 @@ export class DagApiService {
     window.location.port === '4200' ? 'http://127.0.0.1:7474' : window.location.origin;
 
   readonly graphs = signal<Graph[]>([]);
+  readonly config = signal<DagConfig | null>(null);
   readonly selectedGraphId = signal<string>('');
   readonly snapshot = signal<GraphSnapshot | null>(null);
   readonly events = signal<DagEvent[]>([]);
@@ -57,6 +59,17 @@ export class DagApiService {
     setInterval(() => {
       this.nowUnix.set(Math.floor(Date.now() / 1000));
     }, 1000);
+  }
+
+  async loadConfig(): Promise<void> {
+    try {
+      const cfg = await firstValueFrom(this.http.get<DagConfig>(`${this.baseUrl}/v1/config`));
+      if (cfg) {
+        this.config.set(cfg);
+      }
+    } catch {
+      // Fall back to default model names in UI if daemon config is unavailable
+    }
   }
 
   async loadGraphs(): Promise<void> {

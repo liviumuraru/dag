@@ -1,6 +1,7 @@
 # Build & runtime artifacts
 /dag
 /bin/
+/tmp/
 .dag/
 .dag/**
 dag-out/

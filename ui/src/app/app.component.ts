@@ -137,6 +137,55 @@ export class AppComponent implements OnInit, OnDestroy {
     return (snap.edges ?? []).filter((e) => e.from_node === id || e.to_node === id);
   });
 
+  readonly activeSwarmWorkers = computed(() => {
+    const snap = this.api.snapshot();
+    if (!snap) return [];
+    const now = this.api.nowUnix();
+    const workerMap = this.api.workerById();
+    const byWorker = new Map<
+      string,
+      {
+        worker_id: string;
+        model: string;
+        tier: Tier;
+        capabilities: string[];
+        nodes: string[];
+        roles: string[];
+        claimed_at: number;
+        expires_at: number;
+      }
+    >();
+
+    for (const l of snap.active_leases ?? []) {
+      if (l.status !== 'ACTIVE') continue;
+      if (l.expires_at > 0 && l.expires_at <= now) continue;
+      const w = workerMap.get(l.worker_id);
+      const existing = byWorker.get(l.worker_id);
+      if (existing) {
+        if (!existing.nodes.includes(l.node_id)) existing.nodes.push(l.node_id);
+        if (!existing.roles.includes(l.role)) existing.roles.push(l.role);
+        if (l.claimed_at > 0 && (existing.claimed_at === 0 || l.claimed_at < existing.claimed_at)) {
+          existing.claimed_at = l.claimed_at;
+        }
+        if (l.expires_at > existing.expires_at) {
+          existing.expires_at = l.expires_at;
+        }
+      } else {
+        byWorker.set(l.worker_id, {
+          worker_id: l.worker_id,
+          model: w?.model || l.worker_id,
+          tier: (w?.tier || 'standard') as Tier,
+          capabilities: w?.capabilities ?? [],
+          nodes: [l.node_id],
+          roles: [l.role],
+          claimed_at: l.claimed_at,
+          expires_at: l.expires_at,
+        });
+      }
+    }
+    return Array.from(byWorker.values());
+  });
+
   // Inspector Editor Mode: Form (default) or Advanced YAML
   editorMode = signal<'form' | 'yaml'>('form');
   draft: NodeFormDraft | null = null;
@@ -263,6 +312,7 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   ngOnInit(): void {
+    void this.api.loadConfig();
     void this.api.loadGraphs();
   }
 
@@ -746,6 +796,32 @@ export class AppComponent implements OnInit, OnDestroy {
     if (updated && this.draft) {
       this.draft.effective_min_tier = updated.effective_min_tier;
     }
+  }
+
+  async changeNodeTier(n: DagNode, tier: Tier): Promise<void> {
+    if (!tier || tier === n.effective_min_tier) return;
+    await this.api.mutate([{ op: 'ESCALATE_TIER', node_id: n.node_id, target_tier: tier }]);
+    const updated = this.selectedNode();
+    if (updated && updated.node_id === n.node_id && this.draft) {
+      this.draft.effective_min_tier = updated.effective_min_tier;
+    }
+  }
+
+  tierModelName(tier: Tier): string {
+    const cfgModel = this.api.config()?.tier_agents?.[tier]?.model;
+    if (cfgModel) return cfgModel;
+    switch (tier) {
+      case 'frontier':
+        return 'gemini-4-neon-high';
+      case 'standard':
+        return 'gemini-4-neon';
+      default:
+        return 'gemini-4-hydrogen';
+    }
+  }
+
+  tierOptionLabel(tier: Tier): string {
+    return `${tier} · ${this.tierModelName(tier)}`;
   }
 
   async cancelNode(n: DagNode): Promise<void> {

@@ -20,6 +20,9 @@
   - Display the full attached agent output in a dedicated **Agent Output** tab in the UI Inspector Drawer (searchable, attempt switcher, copy/download) and via `dag inspect <node-id> --output`.
   - **Strict isolation invariant:** Attached agent outputs are for **human/operator observability and audit only**—never automatically forwarded to downstream worker leases (downstream workers continue receiving *only* declared contract input artifacts).
 
+- [ ] **MCP for `dag`**
+  - Expand the existing stdio MCP bridge (`dag mcp`) to full orchestrator/worker parity (`dag_plan_apply`, `dag_split`, `dag_invalidate`, `dag_pause`/`dag_resume`, `dag_approve`/`dag_reject`, `dag_git_apply`, `dag_outputs`, `dag_versions`, `dag_config`), expose read-only MCP resources (`dag://graphs/{id}`, nodes, artifacts), support Streamable HTTP/SSE transport in `dag serve`, and auto-configure MCP server entries during `dag init` for `agy` / Claude / IDE clients.
+
 - [ ] **Typed contracts at every boundary**
   - Enforce strict, explicit typed contracts across every boundary in the system: plan validation, `DATA` edge input/output schema matching (not just coarse `ArtifactType`, including JSON Schema compatibility / required field checks), artifact submit/upload validation, HTTP REST / WebSocket / MCP / SDK request & response contracts, and shared schema generation between Go (`internal/model`), Angular (`ui/src/app/models.ts`), and TS/Python SDKs.
 

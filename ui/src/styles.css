@@ -58,3 +58,21 @@ vflow {
   width: 100%;
   height: 100%;
 }
+
+/* Dark theme overrides for Angular Material tabs (azure-blue prebuilt theme uses light-mode on-surface colors) */
+:root,
+.mat-mdc-tab-group {
+  --mat-tab-header-inactive-label-text-color: #94a3b8;
+  --mat-tab-header-inactive-hover-label-text-color: #f1f5f9;
+  --mat-tab-header-inactive-focus-label-text-color: #f1f5f9;
+  --mat-tab-header-active-label-text-color: #22d3ee;
+  --mat-tab-header-active-hover-label-text-color: #67e8f9;
+  --mat-tab-header-active-focus-label-text-color: #22d3ee;
+  --mdc-tab-indicator-active-indicator-color: #06b6d4;
+  --mat-tab-header-active-hover-indicator-color: #22d3ee;
+  --mat-tab-header-active-focus-indicator-color: #06b6d4;
+  --mat-tab-header-divider-color: #1e293b;
+  --mat-tab-header-pagination-icon-color: #cbd5e1;
+  --mat-tab-header-active-ripple-color: rgba(34, 211, 238, 0.16);
+  --mat-tab-header-inactive-ripple-color: rgba(148, 163, 184, 0.16);
+}
