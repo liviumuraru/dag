@@ -75,7 +75,7 @@
 - [ ] **Live WebSocket Sync for Direct-SQLite CLI Mutations**
   - When a local CLI worker falls back to direct SQLite WAL writes while `dag serve` is running, add a lightweight SQLite event-sequence watcher (or file mtime poll every ~500ms) inside `dag serve` so WebSocket UI clients receive live updates automatically even without HTTP requests.
 
-- [ ] **Turnkey DAG Execution & Headless CLI Runner (`dag run` / `dag run-worker`)**
+- [x] **Turnkey DAG Execution & Headless CLI Runner (`dag run` / `dag run-worker`)**
   - Provide a built-in runner (`dag run <graph.yaml>` to apply and execute a DAG with a local worker pool until completion, plus `dag run-worker` for individual workers) wrapping `agy` / `claude -p --output-format json` / `codex`: automatically heartbeats in Go on `TTL/3` (zero LLM heartbeating), streams live stdout/stderr to `POST /v1/graphs/{id}/nodes/{nodeId}/logs`, captures full agent output/transcripts, parses real token/USD usage when available, and submits cleanly.
 
 ---

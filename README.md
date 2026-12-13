@@ -46,7 +46,28 @@ dag serve --addr 127.0.0.1:7474 --ui \
 
 Open **[http://127.0.0.1:7474](http://127.0.0.1:7474)** in your browser.
 
-### 3. Launch Your Agent Swarm
+### 3. Run Turnkey Headless Execution (`dag run` / `dag run-worker`)
+For fully automated execution without manually juggling worker terminals, use `dag`'s built-in headless CLI runner wrapping `agy`, `claude`, `codex`, or any custom `--cmd` (`exec` backend):
+
+```bash
+# Apply and run a DAG to completion purely in-process (no `dag serve` needed;
+# automatically attaches to a running daemon if `.dag/daemon.json` is present)
+dag run plan.yaml -j 4
+
+# Same, but also spin up an ephemeral live UI + WebSocket server during the run
+dag run plan.yaml -j 4 --serve
+
+# Resume an existing graph with explicit runtime/model overrides & cross-model verifier
+dag run --graph g1 --runtime claude --verifier-runtime agy --verifier-model gemini-4-neon
+
+# Or run an individual headless worker loop (automatic TTL/3 Go heartbeating,
+# live log streaming to node_outputs, token/USD parsing, and clean submission)
+dag run-worker --graph g1 --tier standard --role executor --wait 30s
+```
+
+The runner reads default `(runtime, model)` mappings per tier (`fast`, `standard`, `frontier`) from `.dag/config.json` (`dag config show`), stages non-git artifacts outside the worktree so `diff_scope` stays clean, auto-approves edits inside isolated worktrees (`--sandbox` to restrict; verifiers always run read-only), and kills subprocess trees immediately if a lease is revoked.
+
+### 4. Or Launch Interactive Agent Sessions Manually
 
 1. **Orchestrator Agent (1 session — `agy` or `claude`):**
    Prompt it to decompose your feature into a contract-driven DAG:
