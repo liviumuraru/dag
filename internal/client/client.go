@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/liviumuraru/dag/internal/config"
 	"github.com/liviumuraru/dag/internal/model"
 	"github.com/liviumuraru/dag/internal/router"
 )
@@ -353,4 +354,29 @@ func (c *Client) AttachNodeOutput(ctx context.Context, graphID, nodeID string, p
 func (c *Client) PostLog(ctx context.Context, graphID, nodeID string, payload map[string]any) error {
 	ep := "/v1/graphs/" + url.PathEscape(graphID) + "/nodes/" + url.PathEscape(nodeID) + "/logs"
 	return c.doJSON(ctx, http.MethodPost, ep, payload, nil, nil)
+}
+
+func (c *Client) GetConfig(ctx context.Context) (*config.Config, error) {
+	var cfg config.Config
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/config", nil, nil, &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func (c *Client) PutConfig(ctx context.Context, cfg *config.Config) (*config.Config, error) {
+	var out config.Config
+	if err := c.doJSON(ctx, http.MethodPut, "/v1/config", cfg, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) GetNodeDiff(ctx context.Context, graphID, nodeID string) (map[string]any, error) {
+	var out map[string]any
+	ep := "/v1/graphs/" + url.PathEscape(graphID) + "/nodes/" + url.PathEscape(nodeID) + "/diff"
+	if err := c.doJSON(ctx, http.MethodGet, ep, nil, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
