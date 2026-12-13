@@ -25,6 +25,10 @@ sdk/py/.pytest_cache/
 sdk/py/*.egg-info/
 sdk/py/.venv/
 
+# Local agent workspace configs / skills
+.agents/
+.claude/
+
 # OS / Editor
 .DS_Store
 *.swp

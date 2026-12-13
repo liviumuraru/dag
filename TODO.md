@@ -41,6 +41,9 @@
 - [ ] **Update examples**
   - Refresh `examples/` (`feature-swarm`, `research-pipeline`, and add new examples) to showcase latest `dag` capabilities: MCP tools/resources (`dag mcp` & Streamable HTTP `/mcp`), dataset version history & restore, attached agent outputs, subscription utilization/tier config (`dag config`), and realistic multi-language/worktree gates.
 
+- [ ] **Update Angular and dependencies**
+  - Upgrade Angular (`@angular/*`, `@angular/material`, `@angular/cli`, `ngx-vflow`, TypeScript, Tailwind CSS, and Go module dependencies in `go.mod`) to the latest stable versions, fix any breaking API/theming changes, and verify full Go tests, `tsc --noEmit`, `ng build`, and embedded UI rendering.
+
 - [ ] **Typed contracts at every boundary**
   - Enforce strict, explicit typed contracts across every boundary in the system: plan validation, `DATA` edge input/output schema matching (not just coarse `ArtifactType`, including JSON Schema compatibility / required field checks), artifact submit/upload validation, HTTP REST / WebSocket / MCP / SDK request & response contracts, and shared schema generation between Go (`internal/model`), Angular (`ui/src/app/models.ts`), and TS/Python SDKs.
 
