@@ -1,0 +1,94 @@
+title: "Generic Research & Synthesis Pipeline"
+budget_usd: 2.50
+
+nodes:
+  - id: gather-benchmarks
+    title: "Gather Competitor Benchmarks"
+    kind: generic
+    priority: 10
+    goal: "Collect structured latency and cost benchmarks across 3 target runtimes."
+    outputs:
+      - name: metrics
+        type: json
+        json_schema:
+          type: object
+          required: [sources, entries]
+    execution:
+      required_capabilities: ["research"]
+      min_tier: fast
+      est_weight: 1.5
+    verification:
+      deterministic:
+        - id: metrics-schema
+          type: json_schema
+          target_output: metrics
+
+  - id: threat-modeling
+    title: "Draft Threat Model"
+    kind: generic
+    priority: 15
+    goal: "Identify top 5 failure modes and mitigations for multi-agent execution."
+    outputs:
+      - name: threats
+        type: json
+        json_schema:
+          type: object
+          required: [threats]
+    execution:
+      required_capabilities: ["research", "security"]
+      min_tier: standard
+      est_weight: 2.0
+    verification:
+      deterministic:
+        - id: threats-schema
+          type: json_schema
+          target_output: threats
+
+  - id: synthesize-rfc
+    title: "Synthesize Architecture RFC"
+    kind: generic
+    priority: 20
+    goal: "Combine benchmarks and threat model into a concise engineering RFC."
+    inputs:
+      - name: metrics
+        from_node: gather-benchmarks
+        artifact: metrics
+        type: json
+      - name: threats
+        from_node: threat-modeling
+        artifact: threats
+        type: json
+    outputs:
+      - name: rfc_markdown
+        type: text
+    execution:
+      required_capabilities: ["writing"]
+      min_tier: frontier
+      reverify_before_rerun: true
+      est_weight: 2.5
+    verification:
+      semantic:
+        required: true
+        forbid_same_worker: true
+        prefer_different_model: true
+        verifier_capabilities: ["review:arch"]
+        min_tier: standard
+        rubric: |
+          1. Cites concrete numbers from metrics input.
+          2. Addresses every high-severity item from threats input.
+          3. Includes clear rollout milestones.
+
+  - id: final-signoff
+    title: "Operator Sign-Off Gate"
+    kind: gate
+    priority: 25
+    goal: "Final human review before publishing RFC."
+    verification:
+      human_gate:
+        required: true
+        prompt: "Approve RFC for publication?"
+
+edges:
+  - from: synthesize-rfc
+    to: final-signoff
+    kind: ORDER
