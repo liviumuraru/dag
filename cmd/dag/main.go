@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -214,8 +215,47 @@ func printOutput(gf *globalFlags, v any, humanFn func()) {
 // --- Lifecycle & Daemon Commands ---
 // cmdInit is defined in init.go.
 
+func resolveServeAddr(addrFlag string, addrChanged bool, portFlag int, portChanged bool, cfgServePort int) (string, error) {
+	if portChanged {
+		if portFlag < 1 || portFlag > 65535 {
+			return "", model.NewValidationError("invalid --port %d (expected 1..65535)", portFlag)
+		}
+	}
+
+	switch {
+	case addrChanged && !portChanged:
+		trimmed := strings.TrimSpace(addrFlag)
+		if trimmed == "" {
+			return "", model.NewValidationError("--addr cannot be empty")
+		}
+		return trimmed, nil
+	case portChanged && !addrChanged:
+		return fmt.Sprintf("127.0.0.1:%d", portFlag), nil
+	case addrChanged && portChanged:
+		trimmed := strings.TrimSpace(addrFlag)
+		if trimmed == "" {
+			return fmt.Sprintf("127.0.0.1:%d", portFlag), nil
+		}
+		host, _, err := net.SplitHostPort(trimmed)
+		if err != nil {
+			host = strings.TrimPrefix(strings.TrimSuffix(trimmed, "]"), "[")
+		}
+		return net.JoinHostPort(host, strconv.Itoa(portFlag)), nil
+	default:
+		p := cfgServePort
+		if p <= 0 {
+			p = config.DefaultServePort
+		}
+		if p > 65535 {
+			return "", model.NewValidationError("configured serve_port %d out of range (1..65535)", p)
+		}
+		return fmt.Sprintf("127.0.0.1:%d", p), nil
+	}
+}
+
 func cmdServe(gf *globalFlags) *cobra.Command {
 	var addr string
+	var port int
 	var uiEnabled bool
 	var reapInterval time.Duration
 	defaults := model.DefaultTierShadowRates()
@@ -233,7 +273,19 @@ func cmdServe(gf *globalFlags) *cobra.Command {
 			}
 			defer rc.Close()
 
-			cfg, _ := config.Load(rc.dataDir)
+			cfg, err := config.Load(rc.dataDir)
+			if err != nil {
+				return err
+			}
+			listenAddr, err := resolveServeAddr(
+				addr, cmd.Flags().Changed("addr"),
+				port, cmd.Flags().Changed("port"),
+				cfg.ServePort,
+			)
+			if err != nil {
+				return err
+			}
+
 			rates := cfg.ToShadowRates()
 			if cmd.Flags().Changed("shadow-fast") {
 				rates.FastUSDPerRun = shadowFast
@@ -250,7 +302,7 @@ func cmdServe(gf *globalFlags) *cobra.Command {
 			// Write .dag/daemon.json for zero-config CLI/MCP discovery
 			infoPath := filepath.Join(rc.dataDir, "daemon.json")
 			infoBytes, _ := json.MarshalIndent(client.DaemonInfo{
-				Addr:  addr,
+				Addr:  listenAddr,
 				PID:   os.Getpid(),
 				Token: gf.Token,
 			}, "", "  ")
@@ -258,11 +310,12 @@ func cmdServe(gf *globalFlags) *cobra.Command {
 			defer os.Remove(infoPath)
 
 			srv := server.New(rc.engine, rc.router, gf.Token, uiEnabled)
-			fmt.Fprintf(os.Stderr, "dag daemon listening on http://%s (data: %s, ui: %v)\n", addr, rc.dataDir, uiEnabled)
-			return srv.ListenAndServe(ctx, addr)
+			fmt.Fprintf(os.Stderr, "dag daemon listening on http://%s (data: %s, ui: %v)\n", listenAddr, rc.dataDir, uiEnabled)
+			return srv.ListenAndServe(ctx, listenAddr)
 		},
 	}
-	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:7474", "Listen address")
+	cmd.Flags().StringVar(&addr, "addr", fmt.Sprintf("127.0.0.1:%d", config.DefaultServePort), "Listen address")
+	cmd.Flags().IntVarP(&port, "port", "p", config.DefaultServePort, "Listen TCP port (1..65535; overrides configured serve_port)")
 	cmd.Flags().BoolVar(&uiEnabled, "ui", true, "Serve embedded live Angular UI")
 	cmd.Flags().DurationVar(&reapInterval, "reap-interval", 5*time.Second, "Lease expiration reaper interval")
 	cmd.Flags().Float64Var(&shadowFast, "shadow-fast", defaults.FastUSDPerRun, "Estimated shadow USD per fast-tier subscription run")
@@ -285,9 +338,10 @@ func cmdMCP(gf *globalFlags) *cobra.Command {
 			defer rc.Close()
 
 			srv := mcp.NewServer(&mcp.Backend{
-				Client: rc.client,
-				Engine: rc.engine,
-				Router: rc.router,
+				Client:  rc.client,
+				Engine:  rc.engine,
+				Router:  rc.router,
+				DataDir: rc.dataDir,
 			})
 			return srv.ServeStdio(ctx, os.Stdin, os.Stdout)
 		},

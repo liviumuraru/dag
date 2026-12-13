@@ -1,21 +1,21 @@
 # `dag` — LLM & Agent Workspace Context
 
-`dag` is a local-first, runtime-agnostic **Directed-Acyclic-Graph Swarm Orchestrator** shipped as a single static Go binary (`./dag`) with an embedded Angular 19 live control plane, SQLite WAL state store, Git worktree isolation, stdio MCP bridge, and TypeScript/Python SDKs.
+`dag` is a local-first, runtime-agnostic **Directed-Acyclic-Graph Swarm Orchestrator** shipped as a single static Go binary (`./dag`) with an embedded Angular 19 live control plane, SQLite WAL state store, Git worktree isolation, stdio & HTTP/SSE MCP server, and TypeScript/Python SDKs.
 
 ## Repository Layout
 
-- `cmd/dag/` — Cobra CLI entrypoint (`main.go`, `init.go`, `config.go`); connects to running `dag serve` via `.dag/daemon.json` or falls back to direct SQLite WAL access.
+- `cmd/dag/` — Cobra CLI entrypoint (`main.go`, `init.go`, `config.go`); connects to running `dag serve` (`--port`/`-p`, default `7474`) via `.dag/daemon.json` or falls back to direct SQLite WAL access; `dag init --mcp` auto-configures MCP client integration.
 - `internal/model/` — Core domain types (`Graph`, `Contract`, `Node`, `Edge`, `Lease`, `Artifact`, `NodeOutput`, `Worker`, `Event`, `GraphSnapshot`, `MutateRequest`, semantic error types) and canonical `SpecHash` / `InputDigest` hashing (`hash.go`).
 - `internal/store/` — Postgres-ready `Store` / `ReadTx` / `Tx` interface (`store.go`) and dual-pool SQLite WAL implementation (`sqlite.go`: 1 writer + N readers).
 - `internal/engine/` — Transactional graph execution engine (`engine.go`, `graph_ops.go`): `ApplyPlan`, OCC `Mutate`, topological sort, convexity-checked `MERGE_NODES`, `SPLIT_NODE`, `STALE` invalidation, Early Cutoff, critical path weights, and zero-token `merge`/`gate` execution.
 - `internal/router/` — Capability & tier (`fast` / `standard` / `frontier`) lease router, fencing-token verification, 3-class failure escalation (`INFRA_OR_TIMEOUT`, `GATE_FAILED`, `BLOCKED_BY_SPEC`), `Executor ≠ Verifier` cross-model review, subscription shadow-cost tracking, and lease reaper.
-- `internal/server/` — HTTP REST API (`/v1/...`), WebSocket delta/log broadcaster (`hub.go`), and embedded Angular SPA handler (`server.go`).
+- `internal/server/` — HTTP REST API (`/v1/...`), Streamable HTTP/SSE MCP endpoint (`/mcp`), WebSocket delta/log broadcaster (`hub.go`), and embedded Angular SPA handler (`server.go`).
 - `internal/client/` — Go HTTP client with `.dag/daemon.json` auto-discovery.
 - `internal/gitws/` — Git worktree lifecycle (`git worktree`), in-memory `git merge-tree --write-tree`, diff capture, and `dag-out/<graph>` output ref application.
 - `internal/verify/` — Deterministic gate runner (`diff_scope`, `cmd`, `json_schema`, `file_exists`).
 - `internal/artifacts/` — Content-addressed SHA-256 blob store (`.dag/artifacts/`).
-- `internal/config/` — `.dag/config.json` per-tier model defaults & shadow cost rates.
-- `internal/mcp/` — Stdio JSON-RPC 2.0 MCP server (`dag mcp`).
+- `internal/config/` — `.dag/config.json` per-tier model defaults, shadow cost rates, and `serve_port` (default `7474`).
+- `internal/mcp/` — JSON-RPC 2.0 MCP server serving both stdio (`dag mcp`) and Streamable HTTP/SSE (`Handler()` mounted at `/mcp` in `dag serve`), exposing full orchestrator/worker tools and read-only `dag://` resources.
 - `ui/` — Angular 19 standalone app (`ngx-vflow`, Angular Signals, Angular Material, Tailwind CSS, ELK layout). Compiled into `ui/dist/browser/` and embedded into Go via `ui/embed.go`.
 - `sdk/ts/`, `sdk/py/` — Thin TypeScript & Python worker SDKs.
 - `skills/` — Embedded `dag-orchestrator`, `dag-worker`, and `dag-verifier` skill definitions installed by `dag init`.
@@ -48,6 +48,7 @@ python3 benchmark/run_benchmark.py
   ln -sfn /Users/liviumuraru/personal/workspace/dag/ui/node_modules ui/node_modules && ./ui/node_modules/.bin/tsc -p ui/tsconfig.app.json --noEmit; rc=$?; rm -f ui/node_modules; exit $rc
   ```
 - **Binary on PATH:** `~/.local/bin/dag` symlinks to `./dag` in this repo root.
+- **Daemon & MCP endpoints:** `dag serve` listens on `serve_port` from `.dag/config.json` (default `7474`, overridable via `--port` / `-p`) and mounts `/v1/...`, WebSocket, UI, and `/mcp` (Streamable HTTP/SSE); `dag mcp` runs over stdio, and `dag init --mcp` auto-configures MCP clients.
 
 ## Core Architectural Invariants (Do Not Break)
 
@@ -60,6 +61,7 @@ python3 benchmark/run_benchmark.py
    - Standalone components + Angular Signals (`signal`, `computed`, `effect`) — keep `ui/src/app/models.ts` in lockstep with `internal/model/types.go`.
    - **Stable node selection:** Never read `selectedNodeId()` inside the canvas layout `effect()` in `ui/src/app/app.component.ts` so WebSocket updates never reset layout or drop the selected node.
    - **Dark theme + Angular Material:** `ui/angular.json` loads Material's light `azure-blue.css` prebuilt theme; place dark-mode Material token overrides in `ui/src/styles.css` so text/icons remain high-contrast on `bg-slate-900`/`bg-slate-950`.
+7. **MCP Parity Invariant:** Whenever any CLI command, engine operation, REST endpoint (`/v1/...`), config setting, or graph/node/version/output capability is added, changed, or removed in `dag`, you MUST update the MCP server (`internal/mcp/**` — tool schemas/handlers, `dag://` resources, and Streamable HTTP/SSE `Handler()`), `internal/client` if needed, and `internal/mcp/mcp_test.go` in the same change so `dag mcp` (stdio) and `/mcp` (Streamable HTTP/SSE) never drift behind the CLI or REST API.
 
 ## Working With `dag` on This Repo
 

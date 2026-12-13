@@ -16,6 +16,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/liviumuraru/dag/internal/config"
 	"github.com/liviumuraru/dag/internal/engine"
+	"github.com/liviumuraru/dag/internal/mcp"
 	"github.com/liviumuraru/dag/internal/model"
 	"github.com/liviumuraru/dag/internal/router"
 	"github.com/liviumuraru/dag/internal/store"
@@ -23,11 +24,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Server exposes the HTTP REST API, WebSocket delta stream, and embedded Angular UI.
+// Server exposes the HTTP REST API, WebSocket delta stream, Streamable HTTP/SSE MCP endpoint, and embedded Angular UI.
 type Server struct {
 	Engine    *engine.Engine
 	Router    *router.Router
 	Hub       *Hub
+	MCP       *mcp.Server
 	AuthToken string
 	ServeUI   bool
 	mux       *http.ServeMux
@@ -38,10 +40,18 @@ func New(eng *engine.Engine, rtr *router.Router, authToken string, serveUI bool)
 	hub := NewHub()
 	eng.Subscribe(hub.BroadcastEvent)
 
+	mcpSrv := mcp.NewServer(&mcp.Backend{
+		Engine:  eng,
+		Router:  rtr,
+		DataDir: eng.DataDir,
+	})
+	eng.Subscribe(mcpSrv.NotifyEvent)
+
 	s := &Server{
 		Engine:    eng,
 		Router:    rtr,
 		Hub:       hub,
+		MCP:       mcpSrv,
 		AuthToken: authToken,
 		ServeUI:   serveUI,
 		mux:       http.NewServeMux(),
@@ -58,14 +68,15 @@ func (s *Server) Handler() http.Handler {
 		// Local-first CORS headers so Angular dev server or external clients can talk cleanly
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Dag-Actor")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Dag-Actor, Mcp-Session-Id, Accept")
+		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 
 		// Optional shared bearer token for non-loopback binds (skip healthz and static UI assets)
-		if s.AuthToken != "" && strings.HasPrefix(r.URL.Path, "/v1/") {
+		if s.AuthToken != "" && (strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/mcp/")) {
 			auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 			qToken := r.URL.Query().Get("token")
 			if auth != s.AuthToken && qToken != s.AuthToken {
@@ -118,6 +129,9 @@ func (s *Server) registerRoutes() {
 	// Verifier & Human Gate convenience routes
 	s.mux.HandleFunc("POST /v1/nodes/{id}/verify-report", s.handleVerifyReport)
 	s.mux.HandleFunc("POST /v1/nodes/{id}/human-gate", s.handleHumanGate)
+
+	// Streamable HTTP/SSE MCP endpoint (POST, GET, DELETE; OPTIONS handled by CORS middleware)
+	s.mux.Handle("/mcp", s.MCP.Handler())
 
 	// Embedded Angular SPA
 	if s.ServeUI {

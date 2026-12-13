@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -361,4 +362,557 @@ type roundTripFunc func(req *http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+// streamingResponseWriter is a thread-safe http.ResponseWriter + http.Flusher
+// for testing live SSE streams against Server.Handler() without binding TCP sockets.
+type streamingResponseWriter struct {
+	mu      sync.Mutex
+	header  http.Header
+	code    int
+	buf     bytes.Buffer
+	flushed chan struct{}
+}
+
+func newStreamingResponseWriter() *streamingResponseWriter {
+	return &streamingResponseWriter{
+		header:  make(http.Header),
+		flushed: make(chan struct{}, 64),
+	}
+}
+
+func (w *streamingResponseWriter) Header() http.Header {
+	return w.header
+}
+
+func (w *streamingResponseWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	if w.code == 0 {
+		w.code = code
+	}
+	w.mu.Unlock()
+}
+
+func (w *streamingResponseWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *streamingResponseWriter) Flush() {
+	select {
+	case w.flushed <- struct{}{}:
+	default:
+	}
+}
+
+func (w *streamingResponseWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func (w *streamingResponseWriter) StatusCode() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.code
+}
+
+type mcpRPCEnvelope struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      any             `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func newTestServer(t *testing.T, authToken string) (*server.Server, *engine.Engine) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "dag.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	blobs, err := artifacts.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := engine.New(st, blobs, gitws.NewManager(), verify.NewRunner(), dir)
+	rtr := router.New(eng)
+	srv := server.New(eng, rtr, authToken, false)
+	return srv, eng
+}
+
+func postMCPRPC(t *testing.T, handler http.Handler, target string, headers map[string]string, id any, method string, params any) (*httptest.ResponseRecorder, mcpRPCEnvelope) {
+	t.Helper()
+	payload := map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+	}
+	if id != nil {
+		payload["id"] = id
+	}
+	if params != nil {
+		payload["params"] = params
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	var env mcpRPCEnvelope
+	if rec.Body.Len() > 0 && strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+		_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	}
+	return rec, env
+}
+
+func decodeMCPToolText(t *testing.T, env mcpRPCEnvelope) (string, bool) {
+	t.Helper()
+	if env.Error != nil {
+		t.Fatalf("unexpected JSON-RPC error: code=%d msg=%s", env.Error.Code, env.Error.Message)
+	}
+	var res struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(env.Result, &res); err != nil {
+		t.Fatalf("unmarshal tool result: %v (raw=%s)", err, string(env.Result))
+	}
+	if len(res.Content) == 0 {
+		t.Fatalf("empty tool result content")
+	}
+	return res.Content[0].Text, res.IsError
+}
+
+func TestMCPStreamableHTTPAndSSEEndToEnd(t *testing.T) {
+	srv, _ := newTestServer(t, "")
+	if srv.MCP == nil {
+		t.Fatal("expected srv.MCP to be initialized")
+	}
+	handler := srv.Handler()
+
+	// 1. OPTIONS /mcp CORS preflight
+	optReq := httptest.NewRequest(http.MethodOptions, "/mcp", nil)
+	optRec := httptest.NewRecorder()
+	handler.ServeHTTP(optRec, optReq)
+	if optRec.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS /mcp: expected 204, got %d", optRec.Code)
+	}
+	allowHeaders := optRec.Header().Get("Access-Control-Allow-Headers")
+	for _, want := range []string{"Content-Type", "Authorization", "X-Dag-Actor", "Mcp-Session-Id", "Accept"} {
+		if !strings.Contains(allowHeaders, want) {
+			t.Fatalf("Access-Control-Allow-Headers %q missing %q", allowHeaders, want)
+		}
+	}
+	if expose := optRec.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(expose, "Mcp-Session-Id") {
+		t.Fatalf("expected Access-Control-Expose-Headers to contain Mcp-Session-Id, got %q", expose)
+	}
+
+	// 2. POST /mcp initialize -> returns Mcp-Session-Id + tools/resources capabilities
+	initRec, initEnv := postMCPRPC(t, handler, "/mcp", nil, 1, "initialize", map[string]any{
+		"protocolVersion": "2025-03-26",
+	})
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("POST /mcp initialize: expected 200, got %d: %s", initRec.Code, initRec.Body.String())
+	}
+	if initEnv.Error != nil {
+		t.Fatalf("initialize RPC error: %+v", initEnv.Error)
+	}
+	sessionID := initRec.Header().Get("Mcp-Session-Id")
+	if sessionID == "" {
+		t.Fatal("expected non-empty Mcp-Session-Id header from initialize")
+	}
+	if expose := initRec.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(expose, "Mcp-Session-Id") {
+		t.Fatalf("expected Access-Control-Expose-Headers on initialize response, got %q", expose)
+	}
+	var initResult struct {
+		ProtocolVersion string `json:"protocolVersion"`
+		Capabilities    struct {
+			Tools     map[string]any `json:"tools"`
+			Resources map[string]any `json:"resources"`
+		} `json:"capabilities"`
+	}
+	if err := json.Unmarshal(initEnv.Result, &initResult); err != nil {
+		t.Fatalf("unmarshal initialize result: %v", err)
+	}
+	if initResult.ProtocolVersion != "2025-03-26" {
+		t.Fatalf("expected protocolVersion 2025-03-26, got %q", initResult.ProtocolVersion)
+	}
+	if initResult.Capabilities.Tools == nil || initResult.Capabilities.Resources == nil {
+		t.Fatalf("expected both tools and resources capabilities, got %+v", initResult.Capabilities)
+	}
+
+	sessHeaders := map[string]string{"Mcp-Session-Id": sessionID}
+
+	// 3. POST /mcp notification -> 202 Accepted
+	notifRec, _ := postMCPRPC(t, handler, "/mcp", sessHeaders, nil, "notifications/initialized", nil)
+	if notifRec.Code != http.StatusAccepted {
+		t.Fatalf("notifications/initialized: expected 202, got %d", notifRec.Code)
+	}
+
+	// 4. POST /mcp tools/list
+	listRec, listEnv := postMCPRPC(t, handler, "/mcp", sessHeaders, 2, "tools/list", map[string]any{})
+	if listRec.Code != http.StatusOK || listEnv.Error != nil {
+		t.Fatalf("tools/list failed: code=%d err=%+v body=%s", listRec.Code, listEnv.Error, listRec.Body.String())
+	}
+	var listRes struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(listEnv.Result, &listRes); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	toolNames := make(map[string]bool)
+	for _, tl := range listRes.Tools {
+		toolNames[tl.Name] = true
+	}
+	for _, want := range []string{"dag_plan_apply", "dag_status", "dag_versions", "dag_mutate"} {
+		if !toolNames[want] {
+			t.Fatalf("tools/list missing expected tool %q", want)
+		}
+	}
+
+	// 5. POST /mcp tools/call -> dag_plan_apply
+	planRec, planEnv := postMCPRPC(t, handler, "/mcp", sessHeaders, 3, "tools/call", map[string]any{
+		"name": "dag_plan_apply",
+		"arguments": map[string]any{
+			"graph_id": "g-mcp-e2e",
+			"actor_id": "mcp-client",
+			"plan": model.PlanSpec{
+				Title: "MCP HTTP E2E Graph",
+				Nodes: []model.Contract{
+					{ID: "n1", Kind: model.NodeKindGeneric, Goal: "step one"},
+					{ID: "n2", Kind: model.NodeKindGeneric, Goal: "step two"},
+				},
+			},
+		},
+	})
+	if planRec.Code != http.StatusOK {
+		t.Fatalf("dag_plan_apply: expected 200, got %d: %s", planRec.Code, planRec.Body.String())
+	}
+	planText, isErr := decodeMCPToolText(t, planEnv)
+	if isErr {
+		t.Fatalf("dag_plan_apply returned tool error: %s", planText)
+	}
+	var planRes model.MutateResult
+	if err := json.Unmarshal([]byte(planText), &planRes); err != nil || planRes.NewVersion != 1 {
+		t.Fatalf("unexpected dag_plan_apply result: err=%v res=%+v raw=%s", err, planRes, planText)
+	}
+
+	// 6. POST /mcp tools/call -> dag_status
+	statusRec, statusEnv := postMCPRPC(t, handler, "/mcp", sessHeaders, 4, "tools/call", map[string]any{
+		"name":      "dag_status",
+		"arguments": map[string]any{"graph_id": "g-mcp-e2e"},
+	})
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("dag_status: expected 200, got %d: %s", statusRec.Code, statusRec.Body.String())
+	}
+	statusText, isErr := decodeMCPToolText(t, statusEnv)
+	if isErr {
+		t.Fatalf("dag_status returned tool error: %s", statusText)
+	}
+	var statusSnap model.GraphSnapshot
+	if err := json.Unmarshal([]byte(statusText), &statusSnap); err != nil {
+		t.Fatalf("decode dag_status snapshot: %v", err)
+	}
+	if statusSnap.Graph.GraphID != "g-mcp-e2e" || statusSnap.Graph.Version != 1 || len(statusSnap.Nodes) != 2 {
+		t.Fatalf("unexpected dag_status snapshot: %+v", statusSnap)
+	}
+
+	// 7. POST /mcp tools/call -> dag_versions
+	verRec, verEnv := postMCPRPC(t, handler, "/mcp", sessHeaders, 5, "tools/call", map[string]any{
+		"name":      "dag_versions",
+		"arguments": map[string]any{"graph_id": "g-mcp-e2e", "action": "list"},
+	})
+	if verRec.Code != http.StatusOK {
+		t.Fatalf("dag_versions: expected 200, got %d: %s", verRec.Code, verRec.Body.String())
+	}
+	verText, isErr := decodeMCPToolText(t, verEnv)
+	if isErr {
+		t.Fatalf("dag_versions returned tool error: %s", verText)
+	}
+	var verRes struct {
+		GraphID        string                      `json:"graph_id"`
+		CurrentVersion int64                       `json:"current_version"`
+		Versions       []model.GraphVersionSummary `json:"versions"`
+	}
+	if err := json.Unmarshal([]byte(verText), &verRes); err != nil {
+		t.Fatalf("decode dag_versions: %v", err)
+	}
+	if verRes.GraphID != "g-mcp-e2e" || verRes.CurrentVersion != 1 || len(verRes.Versions) != 1 || !verRes.Versions[0].IsCurrent {
+		t.Fatalf("unexpected dag_versions payload: %+v", verRes)
+	}
+
+	// 8. POST /mcp resources/read -> dag://graphs/g-mcp-e2e
+	readRec, readEnv := postMCPRPC(t, handler, "/mcp", sessHeaders, 6, "resources/read", map[string]any{
+		"uri": "dag://graphs/g-mcp-e2e",
+	})
+	if readRec.Code != http.StatusOK || readEnv.Error != nil {
+		t.Fatalf("resources/read failed: code=%d err=%+v body=%s", readRec.Code, readEnv.Error, readRec.Body.String())
+	}
+	var readRes struct {
+		Contents []struct {
+			URI      string `json:"uri"`
+			MimeType string `json:"mimeType"`
+			Text     string `json:"text"`
+		} `json:"contents"`
+	}
+	if err := json.Unmarshal(readEnv.Result, &readRes); err != nil || len(readRes.Contents) != 1 {
+		t.Fatalf("invalid resources/read payload: err=%v raw=%s", err, string(readEnv.Result))
+	}
+	if readRes.Contents[0].URI != "dag://graphs/g-mcp-e2e" || readRes.Contents[0].MimeType != "application/json" {
+		t.Fatalf("unexpected resource metadata: %+v", readRes.Contents[0])
+	}
+	var resSnap model.GraphSnapshot
+	if err := json.Unmarshal([]byte(readRes.Contents[0].Text), &resSnap); err != nil {
+		t.Fatalf("decode resource snapshot: %v", err)
+	}
+	if resSnap.Graph.Title != "MCP HTTP E2E Graph" || len(resSnap.Nodes) != 2 {
+		t.Fatalf("unexpected resource snapshot: %+v", resSnap)
+	}
+
+	// 9. GET /mcp SSE stream receives live notification when graph mutates
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq := httptest.NewRequest(http.MethodGet, "/mcp", nil).WithContext(sseCtx)
+	sseReq.Header.Set("Mcp-Session-Id", sessionID)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	streamW := newStreamingResponseWriter()
+
+	sseDone := make(chan struct{})
+	go func() {
+		defer close(sseDone)
+		handler.ServeHTTP(streamW, sseReq)
+	}()
+
+	// Wait for initial SSE headers flush so subscriber is registered
+	select {
+	case <-streamW.flushed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for GET /mcp initial SSE flush")
+	}
+	if streamW.StatusCode() != http.StatusOK {
+		t.Fatalf("GET /mcp: expected 200, got %d", streamW.StatusCode())
+	}
+	if ct := streamW.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("GET /mcp: expected text/event-stream, got %q", ct)
+	}
+
+	// Mutate graph via MCP tool dag_mutate (v1 -> v2) -> engine publishes events -> NotifyEvent pushes SSE frames
+	mutRec, mutEnv := postMCPRPC(t, handler, "/mcp", sessHeaders, 7, "tools/call", map[string]any{
+		"name": "dag_mutate",
+		"arguments": map[string]any{
+			"graph_id":         "g-mcp-e2e",
+			"expected_version": 1,
+			"operations": []model.MutationOp{
+				{Op: model.OpEditGraph, Title: "MCP HTTP E2E Graph v2"},
+				{Op: model.OpAddNode, Contract: &model.Contract{ID: "n3", Kind: model.NodeKindGeneric, Goal: "step three"}},
+			},
+		},
+	})
+	if mutRec.Code != http.StatusOK {
+		t.Fatalf("dag_mutate: expected 200, got %d: %s", mutRec.Code, mutRec.Body.String())
+	}
+	mutText, isErr := decodeMCPToolText(t, mutEnv)
+	if isErr {
+		t.Fatalf("dag_mutate returned tool error: %s", mutText)
+	}
+
+	// Wait until the SSE stream delivers a live notifications/dag/event frame for g-mcp-e2e
+	deadline := time.After(2 * time.Second)
+	for {
+		body := streamW.String()
+		if strings.Contains(body, "event: message\ndata: ") &&
+			strings.Contains(body, `"method":"notifications/dag/event"`) &&
+			strings.Contains(body, `"graph_id":"g-mcp-e2e"`) &&
+			strings.Contains(body, `"graph_version":2`) {
+			break
+		}
+		select {
+		case <-streamW.flushed:
+		case <-deadline:
+			t.Fatalf("timed out waiting for live SSE mutation notification; got:\n%s", streamW.String())
+		}
+	}
+
+	// Confirm dag_versions now lists versions 2 and 1
+	ver2Rec, ver2Env := postMCPRPC(t, handler, "/mcp", sessHeaders, 8, "tools/call", map[string]any{
+		"name":      "dag_versions",
+		"arguments": map[string]any{"graph_id": "g-mcp-e2e", "action": "list"},
+	})
+	if ver2Rec.Code != http.StatusOK {
+		t.Fatalf("dag_versions after mutate: expected 200, got %d", ver2Rec.Code)
+	}
+	ver2Text, isErr := decodeMCPToolText(t, ver2Env)
+	if isErr || !strings.Contains(ver2Text, `"current_version": 2`) {
+		t.Fatalf("expected current_version 2 in dag_versions, isErr=%v body=%s", isErr, ver2Text)
+	}
+
+	// 10. DELETE /mcp terminates session and closes active GET /mcp SSE stream
+	delReq := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
+	delReq.Header.Set("Mcp-Session-Id", sessionID)
+	delRec := httptest.NewRecorder()
+	handler.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /mcp: expected 204, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+
+	select {
+	case <-sseDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("GET /mcp SSE stream did not exit after DELETE /mcp session teardown")
+	}
+
+	// Subsequent requests with terminated session ID must return 404
+	afterPostRec, _ := postMCPRPC(t, handler, "/mcp", sessHeaders, 9, "ping", nil)
+	if afterPostRec.Code != http.StatusNotFound {
+		t.Fatalf("POST /mcp after DELETE: expected 404, got %d: %s", afterPostRec.Code, afterPostRec.Body.String())
+	}
+	afterGetReq := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	afterGetReq.Header.Set("Mcp-Session-Id", sessionID)
+	afterGetRec := httptest.NewRecorder()
+	handler.ServeHTTP(afterGetRec, afterGetReq)
+	if afterGetRec.Code != http.StatusNotFound {
+		t.Fatalf("GET /mcp after DELETE: expected 404, got %d: %s", afterGetRec.Code, afterGetRec.Body.String())
+	}
+}
+
+func TestMCPAuthTokenEnforcement(t *testing.T) {
+	const secret = "mcp-secret-token-42"
+	srv, eng := newTestServer(t, secret)
+	handler := srv.Handler()
+
+	// 1. OPTIONS /mcp and GET /healthz must bypass bearer auth
+	optRec := httptest.NewRecorder()
+	handler.ServeHTTP(optRec, httptest.NewRequest(http.MethodOptions, "/mcp", nil))
+	if optRec.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS /mcp without token: expected 204, got %d", optRec.Code)
+	}
+	healthRec := httptest.NewRecorder()
+	handler.ServeHTTP(healthRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if healthRec.Code != http.StatusOK {
+		t.Fatalf("GET /healthz without token: expected 200, got %d", healthRec.Code)
+	}
+
+	// 2. Unauthenticated POST / GET / DELETE to /mcp must return 401
+	unauthPostRec, _ := postMCPRPC(t, handler, "/mcp", nil, 1, "initialize", map[string]any{})
+	if unauthPostRec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /mcp without token: expected 401, got %d: %s", unauthPostRec.Code, unauthPostRec.Body.String())
+	}
+
+	wrongTokenRec, _ := postMCPRPC(t, handler, "/mcp", map[string]string{
+		"Authorization": "Bearer wrong-token",
+	}, 1, "initialize", map[string]any{})
+	if wrongTokenRec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /mcp with wrong bearer token: expected 401, got %d: %s", wrongTokenRec.Code, wrongTokenRec.Body.String())
+	}
+
+	unauthGetRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthGetRec, httptest.NewRequest(http.MethodGet, "/mcp", nil))
+	if unauthGetRec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /mcp without token: expected 401, got %d", unauthGetRec.Code)
+	}
+
+	unauthDelRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthDelRec, httptest.NewRequest(http.MethodDelete, "/mcp", nil))
+	if unauthDelRec.Code != http.StatusUnauthorized {
+		t.Fatalf("DELETE /mcp without token: expected 401, got %d", unauthDelRec.Code)
+	}
+
+	// 3. Valid Authorization: Bearer <token> succeeds on POST /mcp
+	authHeaders := map[string]string{"Authorization": "Bearer " + secret}
+	initRec, initEnv := postMCPRPC(t, handler, "/mcp", authHeaders, 1, "initialize", map[string]any{})
+	if initRec.Code != http.StatusOK || initEnv.Error != nil {
+		t.Fatalf("POST /mcp initialize with Bearer token: expected 200, got %d err=%+v body=%s", initRec.Code, initEnv.Error, initRec.Body.String())
+	}
+	sessionID := initRec.Header().Get("Mcp-Session-Id")
+	if sessionID == "" {
+		t.Fatal("expected Mcp-Session-Id with valid Bearer token")
+	}
+
+	// 4. Valid ?token=<token> query parameter succeeds on POST /mcp
+	qPostRec, qPostEnv := postMCPRPC(t, handler, "/mcp?token="+secret, map[string]string{
+		"Mcp-Session-Id": sessionID,
+	}, 2, "ping", nil)
+	if qPostRec.Code != http.StatusOK || qPostEnv.Error != nil {
+		t.Fatalf("POST /mcp?token=...: expected 200, got %d err=%+v body=%s", qPostRec.Code, qPostEnv.Error, qPostRec.Body.String())
+	}
+
+	// 5. Valid ?token=<token> succeeds on GET /mcp SSE stream and receives live mutation events
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	defer sseCancel()
+	sseReq := httptest.NewRequest(http.MethodGet, "/mcp?token="+secret, nil).WithContext(sseCtx)
+	sseReq.Header.Set("Mcp-Session-Id", sessionID)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	streamW := newStreamingResponseWriter()
+
+	sseDone := make(chan struct{})
+	go func() {
+		defer close(sseDone)
+		handler.ServeHTTP(streamW, sseReq)
+	}()
+
+	select {
+	case <-streamW.flushed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for authenticated GET /mcp SSE initial flush")
+	}
+	if streamW.StatusCode() != http.StatusOK {
+		t.Fatalf("authenticated GET /mcp: expected 200, got %d", streamW.StatusCode())
+	}
+
+	// Trigger graph creation via engine and confirm SSE frame is delivered
+	if _, err := eng.ApplyPlan(context.Background(), "g-auth-sse", "", "tester", model.PlanSpec{
+		Title: "Auth SSE Graph",
+		Nodes: []model.Contract{{ID: "a1", Kind: model.NodeKindGeneric, Goal: "test"}},
+	}); err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+
+	deadline := time.After(2 * time.Second)
+	for {
+		if strings.Contains(streamW.String(), `"graph_id":"g-auth-sse"`) {
+			break
+		}
+		select {
+		case <-streamW.flushed:
+		case <-deadline:
+			t.Fatalf("timed out waiting for authenticated SSE event; got:\n%s", streamW.String())
+		}
+	}
+
+	// 6. Valid Authorization: Bearer <token> succeeds on DELETE /mcp and closes SSE stream
+	delReq := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
+	delReq.Header.Set("Authorization", "Bearer "+secret)
+	delReq.Header.Set("Mcp-Session-Id", sessionID)
+	delRec := httptest.NewRecorder()
+	handler.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /mcp with Bearer token: expected 204, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+	select {
+	case <-sseDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("authenticated GET /mcp SSE stream did not exit after DELETE")
+	}
 }

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -23,7 +25,12 @@ import (
 type initOptions struct {
 	TargetDir      string
 	DataDir        string
+	HomeDir        string // injectable home directory for tests; defaults to os.UserHomeDir()
 	SkillsMode     string // local | agy | claude | global | all | none
+	MCPMode        string // local | agy | claude | cursor | global | all | none
+	MCPTransport   string // stdio | http
+	MCPURL         string
+	ServePort      int
 	NoGitignore    bool
 	FastModel      string
 	StandardModel  string
@@ -40,12 +47,14 @@ type initResult struct {
 	DataDir          string                      `json:"data_dir"`
 	DBPath           string                      `json:"db_path"`
 	ConfigPath       string                      `json:"config_path"`
+	ServePort        int                         `json:"serve_port,omitempty"`
 	TierAgents       map[string]config.TierAgent `json:"tier_agents,omitempty"`
 	RepoRoot         string                      `json:"repo_root,omitempty"`
 	BaseCommit       string                      `json:"base_commit,omitempty"`
 	GitVersion       string                      `json:"git_version,omitempty"`
 	GitignoreUpdated bool                        `json:"gitignore_updated"`
 	SkillsInstalled  []string                    `json:"skills_installed,omitempty"`
+	MCPConfigured    []string                    `json:"mcp_configured,omitempty"`
 	DagBinaryInPath  string                      `json:"dag_binary_in_path,omitempty"`
 	Warnings         []string                    `json:"warnings,omitempty"`
 }
@@ -53,18 +62,27 @@ type initResult struct {
 func cmdInit(gf *globalFlags) *cobra.Command {
 	var repo string
 	var skillsMode string
+	var mcpMode, mcpTransport, mcpURL string
+	var servePort int
 	var noGitignore bool
 	var fastModel, standardModel, frontierModel, runtimeName string
 	var nonInteractive bool
 
 	cmd := &cobra.Command{
 		Use:   "init",
-		Short: "Initialize .dag workspace, configure tier models, install agent skills, and verify readiness",
+		Short: "Initialize .dag workspace, configure tier models, install agent skills, configure MCP, and verify readiness",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("serve-port") && (servePort < 1 || servePort > 65535) {
+				return model.NewValidationError("invalid --serve-port %d (expected 1..65535)", servePort)
+			}
 			opts := initOptions{
 				TargetDir:      repo,
 				DataDir:        gf.DataDir,
 				SkillsMode:     skillsMode,
+				MCPMode:        mcpMode,
+				MCPTransport:   mcpTransport,
+				MCPURL:         mcpURL,
+				ServePort:      servePort,
 				NoGitignore:    noGitignore,
 				FastModel:      fastModel,
 				StandardModel:  standardModel,
@@ -82,6 +100,11 @@ func cmdInit(gf *globalFlags) *cobra.Command {
 				fmt.Printf("Initialized dag workspace in %s\n", res.WorkspaceDir)
 				fmt.Printf("  State DB:   %s (SQLite WAL verified)\n", res.DBPath)
 				fmt.Printf("  Config:     %s\n", res.ConfigPath)
+				port := res.ServePort
+				if port <= 0 {
+					port = config.DefaultServePort
+				}
+				fmt.Printf("  Serve Port: %d\n", port)
 				if len(res.TierAgents) > 0 {
 					fmt.Printf("  Tier Models:\n")
 					for _, t := range []string{"fast", "standard", "frontier"} {
@@ -107,13 +130,19 @@ func cmdInit(gf *globalFlags) *cobra.Command {
 						fmt.Printf("              - %s\n", p)
 					}
 				}
+				if len(res.MCPConfigured) > 0 {
+					fmt.Printf("  MCP:        configured %d MCP config file(s):\n", len(res.MCPConfigured))
+					for _, p := range res.MCPConfigured {
+						fmt.Printf("              - %s\n", p)
+					}
+				}
 				if res.DagBinaryInPath != "" {
 					fmt.Printf("  CLI PATH:   %s\n", res.DagBinaryInPath)
 				}
 				for _, w := range res.Warnings {
 					fmt.Printf("  Warning:    %s\n", w)
 				}
-				fmt.Printf("\nNext: run `dag serve --ui` and open http://127.0.0.1:7474 (customize tiers anytime with `dag config edit`)\n")
+				fmt.Printf("\nNext: run `dag serve --ui` and open http://127.0.0.1:%d (customize tiers anytime with `dag config edit`)\n", port)
 			})
 			return nil
 		},
@@ -121,6 +150,10 @@ func cmdInit(gf *globalFlags) *cobra.Command {
 
 	cmd.Flags().StringVar(&repo, "repo", ".", "Target workspace or repository directory")
 	cmd.Flags().StringVar(&skillsMode, "skills", "local", "Where to install dag skills: local (.agents/skills + .claude/skills) | agy | claude | global | all | none")
+	cmd.Flags().StringVar(&mcpMode, "mcp", "local", "Where to configure dag MCP server: local (.mcp.json + .agents/mcp_config.json) | agy | claude | cursor | global | all | none")
+	cmd.Flags().StringVar(&mcpTransport, "mcp-transport", "stdio", "MCP server transport entry format: stdio | http")
+	cmd.Flags().StringVar(&mcpURL, "mcp-url", "", "MCP HTTP endpoint URL when --mcp-transport=http (default: http://127.0.0.1:<serve_port>/mcp)")
+	cmd.Flags().IntVar(&servePort, "serve-port", 0, "Persist default TCP port for `dag serve` and MCP HTTP URL in .dag/config.json (1..65535)")
 	cmd.Flags().BoolVar(&noGitignore, "no-gitignore", false, "Do not add .dag/ to .gitignore")
 	cmd.Flags().StringVar(&fastModel, "fast-model", "", "Default model for fast tier (e.g. gemini-4-hydrogen)")
 	cmd.Flags().StringVar(&standardModel, "standard-model", "", "Default model for standard tier (e.g. gemini-4-neon)")
@@ -132,6 +165,10 @@ func cmdInit(gf *globalFlags) *cobra.Command {
 }
 
 func runInit(ctx context.Context, opts initOptions) (*initResult, error) {
+	if opts.ServePort < 0 || opts.ServePort > 65535 {
+		return nil, model.NewValidationError("invalid --serve-port %d (expected 1..65535)", opts.ServePort)
+	}
+
 	targetDir := opts.TargetDir
 	if targetDir == "" {
 		var err error
@@ -144,6 +181,24 @@ func runInit(ctx context.Context, opts initOptions) (*initResult, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	homeDir := opts.HomeDir
+	if homeDir == "" {
+		homeDir, _ = os.UserHomeDir()
+	}
+
+	skillDirs, err := resolveSkillTargetDirs(absTarget, homeDir, opts.SkillsMode)
+	if err != nil {
+		return nil, err
+	}
+	mcpFiles, err := resolveMCPTargetFiles(absTarget, homeDir, opts.MCPMode)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := buildMCPServerEntry(opts.MCPTransport, opts.MCPURL, config.DefaultServePort); err != nil {
+		return nil, err
+	}
+
 	if err := os.MkdirAll(absTarget, 0o755); err != nil {
 		return nil, fmt.Errorf("create target dir: %w", err)
 	}
@@ -181,10 +236,13 @@ func runInit(ctx context.Context, opts initOptions) (*initResult, error) {
 		return nil, err
 	}
 
-	// 1b. Load/configure tier agent models (.dag/config.json)
+	// 1b. Load/configure tier agent models and serve port (.dag/config.json)
 	cfg, err := config.Load(dataDir)
 	if err != nil {
 		return nil, err
+	}
+	if opts.ServePort > 0 {
+		cfg.ServePort = opts.ServePort
 	}
 	if opts.Runtime != "" {
 		for k, v := range cfg.TierAgents {
@@ -228,6 +286,7 @@ func runInit(ctx context.Context, opts initOptions) (*initResult, error) {
 		DataDir:      dataDir,
 		DBPath:       dbPath,
 		ConfigPath:   config.Path(dataDir),
+		ServePort:    cfg.ServePort,
 		TierAgents:   cfg.TierAgents,
 	}
 
@@ -254,16 +313,26 @@ func runInit(ctx context.Context, opts initOptions) (*initResult, error) {
 	}
 
 	// 3. Install embedded dag skills according to --skills mode
-	skillDirs, err := resolveSkillTargetDirs(absTarget, opts.SkillsMode)
-	if err != nil {
-		return nil, err
-	}
 	for _, dir := range skillDirs {
 		paths, err := skills.InstallTo(dir)
 		if err != nil {
 			return nil, err
 		}
 		res.SkillsInstalled = append(res.SkillsInstalled, paths...)
+	}
+
+	// 3b. Auto-configure MCP client config files according to --mcp mode
+	if len(mcpFiles) > 0 {
+		entry, err := buildMCPServerEntry(opts.MCPTransport, opts.MCPURL, cfg.ServePort)
+		if err != nil {
+			return nil, err
+		}
+		for _, fp := range mcpFiles {
+			if err := upsertMCPServerConfig(fp, "dag", entry); err != nil {
+				return nil, fmt.Errorf("configure MCP file %s: %w", fp, err)
+			}
+			res.MCPConfigured = append(res.MCPConfigured, fp)
+		}
 	}
 
 	// 4. Verify `dag` is usable from PATH
@@ -281,8 +350,7 @@ func runInit(ctx context.Context, opts initOptions) (*initResult, error) {
 	return res, nil
 }
 
-func resolveSkillTargetDirs(workspaceDir, mode string) ([]string, error) {
-	home, _ := os.UserHomeDir()
+func resolveSkillTargetDirs(workspaceDir, homeDir, mode string) ([]string, error) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "", "local":
 		return []string{
@@ -294,22 +362,22 @@ func resolveSkillTargetDirs(workspaceDir, mode string) ([]string, error) {
 	case "claude":
 		return []string{filepath.Join(workspaceDir, ".claude", "skills")}, nil
 	case "global":
-		if home == "" {
+		if homeDir == "" {
 			return nil, model.NewValidationError("cannot determine home directory for --skills global")
 		}
 		return []string{
-			filepath.Join(home, ".gemini", "config", "skills"),
-			filepath.Join(home, ".claude", "skills"),
+			filepath.Join(homeDir, ".gemini", "config", "skills"),
+			filepath.Join(homeDir, ".claude", "skills"),
 		}, nil
 	case "all":
 		dirs := []string{
 			filepath.Join(workspaceDir, ".agents", "skills"),
 			filepath.Join(workspaceDir, ".claude", "skills"),
 		}
-		if home != "" {
+		if homeDir != "" {
 			dirs = append(dirs,
-				filepath.Join(home, ".gemini", "config", "skills"),
-				filepath.Join(home, ".claude", "skills"),
+				filepath.Join(homeDir, ".gemini", "config", "skills"),
+				filepath.Join(homeDir, ".claude", "skills"),
 			)
 		}
 		return dirs, nil
@@ -318,6 +386,152 @@ func resolveSkillTargetDirs(workspaceDir, mode string) ([]string, error) {
 	default:
 		return nil, model.NewValidationError("invalid --skills mode %q (expected local|agy|claude|global|all|none)", mode)
 	}
+}
+
+func resolveMCPTargetFiles(workspaceDir, homeDir, mode string) ([]string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "local":
+		return []string{
+			filepath.Join(workspaceDir, ".mcp.json"),
+			filepath.Join(workspaceDir, ".agents", "mcp_config.json"),
+		}, nil
+	case "agy":
+		return []string{filepath.Join(workspaceDir, ".agents", "mcp_config.json")}, nil
+	case "claude":
+		return []string{filepath.Join(workspaceDir, ".mcp.json")}, nil
+	case "cursor":
+		return []string{filepath.Join(workspaceDir, ".cursor", "mcp.json")}, nil
+	case "global":
+		if homeDir == "" {
+			return nil, model.NewValidationError("cannot determine home directory for --mcp global")
+		}
+		return []string{
+			filepath.Join(homeDir, ".gemini", "config", "mcp_config.json"),
+			filepath.Join(homeDir, ".claude.json"),
+		}, nil
+	case "all":
+		files := []string{
+			filepath.Join(workspaceDir, ".mcp.json"),
+			filepath.Join(workspaceDir, ".agents", "mcp_config.json"),
+			filepath.Join(workspaceDir, ".cursor", "mcp.json"),
+		}
+		if homeDir != "" {
+			files = append(files,
+				filepath.Join(homeDir, ".gemini", "config", "mcp_config.json"),
+				filepath.Join(homeDir, ".claude.json"),
+			)
+		}
+		return files, nil
+	case "none":
+		return nil, nil
+	default:
+		return nil, model.NewValidationError("invalid --mcp mode %q (expected local|agy|claude|cursor|global|all|none)", mode)
+	}
+}
+
+func buildMCPServerEntry(transport, mcpURL string, servePort int) (map[string]any, error) {
+	switch strings.ToLower(strings.TrimSpace(transport)) {
+	case "", "stdio":
+		return map[string]any{
+			"command": "dag",
+			"args":    []string{"mcp"},
+		}, nil
+	case "http":
+		u := strings.TrimSpace(mcpURL)
+		if u == "" {
+			p := servePort
+			if p <= 0 {
+				p = config.DefaultServePort
+			}
+			u = fmt.Sprintf("http://127.0.0.1:%d/mcp", p)
+		}
+		return map[string]any{
+			"url": u,
+		}, nil
+	default:
+		return nil, model.NewValidationError("invalid --mcp-transport %q (expected stdio|http)", transport)
+	}
+}
+
+func upsertMCPServerConfig(filePath, serverName string, entry map[string]any) error {
+	var perm os.FileMode = 0o644
+	doc := make(map[string]any)
+
+	if fi, err := os.Stat(filePath); err == nil {
+		perm = fi.Mode().Perm()
+		raw, err := os.ReadFile(filePath)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", filePath, err)
+		}
+		if strings.TrimSpace(string(raw)) != "" {
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			if err := dec.Decode(&doc); err != nil {
+				return fmt.Errorf("parse existing JSON in %s: %w", filePath, err)
+			}
+			if doc == nil {
+				doc = make(map[string]any)
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat %s: %w", filePath, err)
+	}
+
+	var servers map[string]any
+	if existing, ok := doc["mcpServers"]; ok && existing != nil {
+		m, ok := existing.(map[string]any)
+		if !ok {
+			return fmt.Errorf("existing mcpServers in %s is not a JSON object", filePath)
+		}
+		servers = m
+	} else {
+		servers = make(map[string]any)
+	}
+
+	servers[serverName] = entry
+	doc["mcpServers"] = servers
+
+	dir := filepath.Dir(filePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create dir %s: %w", dir, err)
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(doc); err != nil {
+		return fmt.Errorf("encode JSON for %s: %w", filePath, err)
+	}
+
+	tmp, err := os.CreateTemp(dir, ".mcp-config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file in %s: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp file for %s: %w", filePath, err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp file for %s: %w", filePath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file for %s: %w", filePath, err)
+	}
+	if err := os.Rename(tmpPath, filePath); err != nil {
+		return fmt.Errorf("replace %s: %w", filePath, err)
+	}
+	cleanup = false
+	return nil
 }
 
 var gitVerRe = regexp.MustCompile(`(\d+)\.(\d+)`)
