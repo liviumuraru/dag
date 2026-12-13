@@ -63,7 +63,7 @@ python3 benchmark/run_benchmark.py
 
 ## Working With `dag` on This Repo
 
-- Active roadmap items live in `TODO.md`; architecture details live in `PLAN.md`.
+- Active roadmap items live in `TODO.md`.
 - When planning or executing multi-step features via `dag`, use the installed skills (`dag-orchestrator`, `dag-worker`, `dag-verifier`), enforce `strict_scopes: true` with disjoint `write_scope` globs, and converge parallel coding branches into a `kind: merge` node.
 
 ## Session Work Queue (`./tmp/`)

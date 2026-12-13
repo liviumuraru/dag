@@ -20,8 +20,26 @@
   - Display the full attached agent output in a dedicated **Agent Output** tab in the UI Inspector Drawer (searchable, attempt switcher, copy/download) and via `dag inspect <node-id> --output`.
   - **Strict isolation invariant:** Attached agent outputs are for **human/operator observability and audit only**—never automatically forwarded to downstream worker leases (downstream workers continue receiving *only* declared contract input artifacts).
 
-- [ ] **MCP for `dag`**
+- [x] **MCP for `dag`**
   - Expand the existing stdio MCP bridge (`dag mcp`) to full orchestrator/worker parity (`dag_plan_apply`, `dag_split`, `dag_invalidate`, `dag_pause`/`dag_resume`, `dag_approve`/`dag_reject`, `dag_git_apply`, `dag_outputs`, `dag_versions`, `dag_config`), expose read-only MCP resources (`dag://graphs/{id}`, nodes, artifacts), support Streamable HTTP/SSE transport in `dag serve`, and auto-configure MCP server entries during `dag init` for `agy` / Claude / IDE clients.
+
+- [ ] **Adversarial critique of subscription-based usage tracking**
+  - Stress-test and audit the current subscription utilization & shadow-cost model (`ComputeSec`, `ShadowSpentUSD`, `BillingMode`, per-tier flat shadow rates) against real-world failure modes: flat-rate inaccuracy across tiny vs. huge context windows, uncounted/failed/reaped attempts, token-budget vs. wall-clock drift, hybrid billing edge cases, and whether shadow USD misleads operators compared to native subscription quota/rate-limit signals.
+
+- [ ] **Better visualisation and editing for the agent goal/instructions in the UI**
+  - Replace the cramped `h-16` plain textarea for node `goal` / instructions in the Inspector drawer and modals with a rich, resizable / expandable editor (fullscreen modal or auto-expanding pane, Markdown preview toggle, structured section formatting, copy button, and clean readable display in both live and historical read-only views).
+
+- [ ] **Nodes should be resizable in the UI, on both axes**
+  - Allow operators to resize individual DAG node cards on the `ngx-vflow` canvas horizontally and vertically (drag handles on edges/corner with sensible min/max bounds), persisting custom per-node dimensions across live WebSocket updates and layout refreshes so dense node titles, goals, or badges remain readable without clipping.
+
+- [ ] **Select with search for model tiers and graph select**
+  - Replace the plain native `<select>` dropdowns for the top-bar Graph Switcher and model tier selectors (node cards, Inspector, modals) with a compact dark-themed searchable combobox/select supporting keyboard navigation, instant fuzzy filtering by graph ID/title or tier/model name, and clean truncation/tooltips.
+
+- [ ] **Live agent output in the UI as it executes**
+  - Stream real-time worker/verifier stdout, tool calls, and assistant progress chunks live into the Inspector **Agent Output** tab while a node is `RUNNING`/`VERIFYING` (auto-follow toggle, live streaming indicator badge, incremental append via WebSocket `log` frames + fallback polling/reconnect catch-up, and wire `dag-worker`/`dag-verifier` and runner wrappers to emit live chunks to `POST /v1/graphs/{id}/nodes/{nodeId}/logs` as they work).
+
+- [ ] **Update examples**
+  - Refresh `examples/` (`feature-swarm`, `research-pipeline`, and add new examples) to showcase latest `dag` capabilities: MCP tools/resources (`dag mcp` & Streamable HTTP `/mcp`), dataset version history & restore, attached agent outputs, subscription utilization/tier config (`dag config`), and realistic multi-language/worktree gates.
 
 - [ ] **Typed contracts at every boundary**
   - Enforce strict, explicit typed contracts across every boundary in the system: plan validation, `DATA` edge input/output schema matching (not just coarse `ArtifactType`, including JSON Schema compatibility / required field checks), artifact submit/upload validation, HTTP REST / WebSocket / MCP / SDK request & response contracts, and shared schema generation between Go (`internal/model`), Angular (`ui/src/app/models.ts`), and TS/Python SDKs.
@@ -39,7 +57,7 @@
   - Stamp the `dag` binary at build time via `-ldflags` (`version`, `git commit`, `build date`, `dirty` state) and expose it via `dag version` / `dag --version`, `GET /healthz`, and the UI footer so operators can immediately verify whether the installed binary and running daemon match `main` or a release tag.
   - Add explicit schema versioning for `graph.yaml` plans, `.dag/config.json`, SQLite migrations, and `/v1` API compatibility checks, plus SemVer git tagging and automated release builds.
 
-- [ ] **Specify `dag serve` start port**
+- [x] **Specify `dag serve` start port**
   - Add a first-class `--port` / `-p` flag on `dag serve` (in addition to `--addr`), allow persisting a default start port in `.dag/config.json` (`dag config`), and support a configurable port range / auto-increment fallback when the requested start port is already in use while recording the bound address in `.dag/daemon.json`.
 
 - [ ] **UI Tier-Agent Configuration Panel**

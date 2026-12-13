@@ -397,13 +397,6 @@
             Force STALE
           </button>
           <button
-            class="px-2 py-1 rounded text-[11px] font-mono bg-fuchsia-500/20 hover:bg-fuchsia-500/30 text-fuchsia-200 border border-fuchsia-500/40 disabled:opacity-40 disabled:cursor-not-allowed"
-            [disabled]="api.isViewingHistorical()"
-            (click)="escalateTier(n)"
-          >
-            Escalate Tier
-          </button>
-          <button
             class="px-2 py-1 rounded text-[11px] font-mono bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-500/40 disabled:opacity-40 disabled:cursor-not-allowed"
             [disabled]="api.isViewingHistorical()"
             (click)="openSplitModal(n)"

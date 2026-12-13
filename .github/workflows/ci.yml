@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ui:
+    name: UI Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
+      - name: Typecheck Angular UI
+        run: ./ui/node_modules/.bin/tsc -p ui/tsconfig.app.json --noEmit
+      - name: Build Angular UI
+        run: npm --prefix ui run build
+
+  go:
+    name: Go Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Configure git identity for worktree tests
+        run: |
+          git config --global user.name "dag-ci"
+          git config --global user.email "dag-ci@users.noreply.github.com"
+      - name: Go vet
+        run: go vet ./...
+      - name: Go test (-race)
+        run: go test -race ./...
+      - name: Build static binary
+        run: CGO_ENABLED=0 go build -o dag ./cmd/dag
+
+  sdk:
+    name: SDK Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: TypeScript SDK tests
+        run: node --test sdk/ts/tests/sdk.test.ts
+      - name: Python SDK tests
+        run: python3 -m unittest sdk/py/tests/test_sdk.py

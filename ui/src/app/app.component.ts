@@ -895,15 +895,6 @@ export class AppComponent implements OnInit, OnDestroy {
     );
   }
 
-  async escalateTier(n: DagNode): Promise<void> {
-    if (this.api.isViewingHistorical()) return;
-    await this.api.mutate([{ op: 'ESCALATE_TIER', node_id: n.node_id }]);
-    const updated = this.selectedNode();
-    if (updated && this.draft) {
-      this.draft.effective_min_tier = updated.effective_min_tier;
-    }
-  }
-
   async changeNodeTier(n: DagNode, tier: Tier): Promise<void> {
     if (this.api.isViewingHistorical()) return;
     if (!tier || tier === n.effective_min_tier) return;
