@@ -145,6 +145,21 @@ CREATE TABLE IF NOT EXISTS node_outputs (
     UNIQUE(graph_id, node_id, attempt, role)
 );
 CREATE INDEX IF NOT EXISTS idx_node_outputs_graph_node ON node_outputs(graph_id, node_id, attempt DESC, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS graph_versions (
+    graph_id      TEXT NOT NULL,
+    version       INTEGER NOT NULL,
+    title         TEXT NOT NULL DEFAULT '',
+    actor_id      TEXT NOT NULL DEFAULT '',
+    summary       TEXT NOT NULL DEFAULT '',
+    node_count    INTEGER NOT NULL DEFAULT 0,
+    edge_count    INTEGER NOT NULL DEFAULT 0,
+    snapshot_json TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    PRIMARY KEY (graph_id, version),
+    FOREIGN KEY (graph_id) REFERENCES graphs(graph_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_graph_versions_graph ON graph_versions(graph_id, version DESC);
 `
 
 // SQLiteStore implements Store using dual connection pools (1 writer + N readers) in WAL mode.
@@ -418,6 +433,88 @@ func scanGraph(s scanner) (model.Graph, error) {
 		g.BudgetUSD = &v
 	}
 	return g, nil
+}
+
+func (t *sqliteTx) SaveGraphVersion(ctx context.Context, rec model.GraphVersionRecord) error {
+	snapshotBytes, err := json.Marshal(rec.Snapshot)
+	if err != nil {
+		return fmt.Errorf("marshal graph version snapshot: %w", err)
+	}
+	_, err = t.q.ExecContext(ctx, `
+		INSERT INTO graph_versions (
+			graph_id, version, title, actor_id, summary,
+			node_count, edge_count, snapshot_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(graph_id, version) DO UPDATE SET
+			title=excluded.title,
+			actor_id=excluded.actor_id,
+			summary=excluded.summary,
+			node_count=excluded.node_count,
+			edge_count=excluded.edge_count,
+			snapshot_json=excluded.snapshot_json,
+			created_at=excluded.created_at`,
+		rec.GraphID, rec.Version, rec.Title, rec.ActorID, rec.Summary,
+		rec.NodeCount, rec.EdgeCount, string(snapshotBytes), rec.CreatedAt,
+	)
+	return err
+}
+
+func (t *sqliteTx) ListGraphVersions(ctx context.Context, graphID string) ([]model.GraphVersionSummary, error) {
+	rows, err := t.q.QueryContext(ctx, `
+		SELECT gv.graph_id, gv.version, gv.title, gv.actor_id, gv.summary,
+			   gv.node_count, gv.edge_count, gv.created_at,
+			   CASE WHEN g.version IS NOT NULL AND gv.version = g.version THEN 1 ELSE 0 END AS is_current
+		FROM graph_versions gv
+		LEFT JOIN graphs g ON g.graph_id = gv.graph_id
+		WHERE gv.graph_id=?
+		ORDER BY gv.version DESC`, graphID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]model.GraphVersionSummary, 0)
+	for rows.Next() {
+		var s model.GraphVersionSummary
+		var isCurrent int
+		if err := rows.Scan(
+			&s.GraphID, &s.Version, &s.Title, &s.ActorID, &s.Summary,
+			&s.NodeCount, &s.EdgeCount, &s.CreatedAt, &isCurrent,
+		); err != nil {
+			return nil, err
+		}
+		s.IsCurrent = isCurrent != 0
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+func (t *sqliteTx) GetGraphVersion(ctx context.Context, graphID string, version int64) (*model.GraphVersionRecord, error) {
+	row := t.q.QueryRowContext(ctx, `
+		SELECT gv.graph_id, gv.version, gv.title, gv.actor_id, gv.summary,
+			   gv.node_count, gv.edge_count, gv.created_at,
+			   CASE WHEN g.version IS NOT NULL AND gv.version = g.version THEN 1 ELSE 0 END AS is_current,
+			   gv.snapshot_json
+		FROM graph_versions gv
+		LEFT JOIN graphs g ON g.graph_id = gv.graph_id
+		WHERE gv.graph_id=? AND gv.version=?`, graphID, version)
+	var rec model.GraphVersionRecord
+	var isCurrent int
+	var snapshotJSON string
+	err := row.Scan(
+		&rec.GraphID, &rec.Version, &rec.Title, &rec.ActorID, &rec.Summary,
+		&rec.NodeCount, &rec.EdgeCount, &rec.CreatedAt, &isCurrent, &snapshotJSON,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, &model.NotFoundError{Message: fmt.Sprintf("graph %q version %d not found", graphID, version)}
+	}
+	if err != nil {
+		return nil, err
+	}
+	rec.IsCurrent = isCurrent != 0
+	if err := json.Unmarshal([]byte(snapshotJSON), &rec.Snapshot); err != nil {
+		return nil, fmt.Errorf("unmarshal snapshot for graph %s version %d: %w", graphID, version, err)
+	}
+	return &rec, nil
 }
 
 func (t *sqliteTx) UpsertNode(ctx context.Context, n model.Node) error {

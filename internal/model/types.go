@@ -705,6 +705,31 @@ type GraphSnapshot struct {
 	Utilization  *UtilizationSummary `json:"utilization,omitempty"`
 }
 
+// GraphVersionSummary describes metadata for a persisted OCC version snapshot of a graph.
+type GraphVersionSummary struct {
+	GraphID   string `json:"graph_id"`
+	Version   int64  `json:"version"`
+	Title     string `json:"title"`
+	ActorID   string `json:"actor_id,omitempty"`
+	Summary   string `json:"summary,omitempty"`
+	NodeCount int    `json:"node_count"`
+	EdgeCount int    `json:"edge_count"`
+	CreatedAt int64  `json:"created_at"`
+	IsCurrent bool   `json:"is_current,omitempty"`
+}
+
+// GraphVersionRecord stores a persisted OCC version summary alongside its full GraphSnapshot.
+type GraphVersionRecord struct {
+	GraphVersionSummary
+	Snapshot GraphSnapshot `json:"snapshot"`
+}
+
+// RestoreVersionRequest is the payload for POST /v1/graphs/{id}/versions/{version}/restore.
+type RestoreVersionRequest struct {
+	ExpectedVersion int64          `json:"expected_version"`
+	OnActive        OnActivePolicy `json:"on_active,omitempty"`
+}
+
 // Semantic Error Types mapped to HTTP status codes and CLI exit codes.
 
 // ValidationError -> HTTP 400/422, CLI exit code 2.
