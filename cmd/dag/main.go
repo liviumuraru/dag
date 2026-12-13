@@ -71,6 +71,8 @@ func main() {
 		cmdConfig(&gf),
 		cmdServe(&gf),
 		cmdMCP(&gf),
+		cmdRun(&gf),
+		cmdRunWorker(&gf),
 		cmdPlan(&gf),
 		cmdStatus(&gf),
 		cmdInspect(&gf),
