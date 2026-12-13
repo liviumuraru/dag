@@ -58,7 +58,7 @@ func (s *Server) Handler() http.Handler {
 		// Local-first CORS headers so Angular dev server or external clients can talk cleanly
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Dag-Actor")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -83,10 +83,13 @@ func (s *Server) registerRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	})
 
-	// Graphs & Plans & Mutations
+	// Graphs & Plans & Mutations & Versions
 	s.mux.HandleFunc("POST /v1/graphs", s.handleCreateGraph)
 	s.mux.HandleFunc("GET /v1/graphs", s.handleListGraphs)
 	s.mux.HandleFunc("GET /v1/graphs/{id}", s.handleGetGraph)
+	s.mux.HandleFunc("GET /v1/graphs/{id}/versions", s.handleListGraphVersions)
+	s.mux.HandleFunc("GET /v1/graphs/{id}/versions/{version}", s.handleGetGraphVersion)
+	s.mux.HandleFunc("POST /v1/graphs/{id}/versions/{version}/restore", s.handleRestoreGraphVersion)
 	s.mux.HandleFunc("POST /v1/graphs/{id}/plan", s.handleApplyPlan)
 	s.mux.HandleFunc("POST /v1/graphs/{id}/mutate", s.handleMutate)
 	s.mux.HandleFunc("GET /v1/graphs/{id}/stream", s.handleWSStream)
@@ -160,12 +163,88 @@ func (s *Server) handleListGraphs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetGraph(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if vStr := strings.TrimSpace(r.URL.Query().Get("version")); vStr != "" {
+		ver, err := strconv.ParseInt(vStr, 10, 64)
+		if err != nil || ver <= 0 {
+			writeErr(w, model.NewValidationError("invalid version %q: must be a positive integer", vStr))
+			return
+		}
+		snap, err := s.Engine.GetVersionSnapshot(r.Context(), id, ver)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
+		return
+	}
 	snap, err := s.Engine.GetSnapshot(r.Context(), id)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleListGraphVersions(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	versions, err := s.Engine.ListGraphVersions(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var currentVersion int64
+	for _, v := range versions {
+		if v.IsCurrent {
+			currentVersion = v.Version
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"graph_id":        id,
+		"current_version": currentVersion,
+		"versions":        versions,
+	})
+}
+
+func (s *Server) handleGetGraphVersion(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	vStr := r.PathValue("version")
+	ver, err := strconv.ParseInt(vStr, 10, 64)
+	if err != nil || ver <= 0 {
+		writeErr(w, model.NewValidationError("invalid version %q: must be a positive integer", vStr))
+		return
+	}
+	snap, err := s.Engine.GetVersionSnapshot(r.Context(), id, ver)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleRestoreGraphVersion(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	vStr := r.PathValue("version")
+	ver, err := strconv.ParseInt(vStr, 10, 64)
+	if err != nil || ver <= 0 {
+		writeErr(w, model.NewValidationError("invalid version %q: must be a positive integer", vStr))
+		return
+	}
+	var req model.RestoreVersionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, model.NewValidationError("invalid restore json: %v", err))
+		return
+	}
+	actor := r.Header.Get("X-Dag-Actor")
+	if actor == "" {
+		actor = "api"
+	}
+	res, err := s.Engine.RestoreGraphVersion(r.Context(), id, ver, actor, req.ExpectedVersion, req.OnActive)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleApplyPlan(w http.ResponseWriter, r *http.Request) {

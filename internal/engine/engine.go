@@ -105,6 +105,9 @@ func (e *Engine) CreateGraph(ctx context.Context, graphID, title, repoRoot, base
 			return err
 		}
 		emitted = append(emitted, ev)
+		if err := captureGraphVersionTx(ctx, tx, g.GraphID, "orchestrator", "Graph created"); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
@@ -114,122 +117,722 @@ func (e *Engine) CreateGraph(ctx context.Context, graphID, title, repoRoot, base
 	return &g, nil
 }
 
+// buildSnapshotTx builds the full consistent GraphSnapshot inside an active read or write transaction.
+func buildSnapshotTx(ctx context.Context, tx store.ReadTx, graphID string) (*model.GraphSnapshot, error) {
+	g, err := tx.GetGraph(ctx, graphID)
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := tx.ListNodes(ctx, graphID)
+	if err != nil {
+		return nil, err
+	}
+	edges, err := tx.ListEdges(ctx, graphID)
+	if err != nil {
+		return nil, err
+	}
+	leases, err := tx.ListActiveLeases(ctx, graphID)
+	if err != nil {
+		return nil, err
+	}
+	arts, err := tx.ListArtifacts(ctx, graphID)
+	if err != nil {
+		return nil, err
+	}
+	outputs, err := tx.ListGraphOutputs(ctx, graphID)
+	if err != nil {
+		return nil, err
+	}
+	workers, err := tx.ListWorkers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	lastSeq, err := tx.GetLatestEventSeq(ctx, graphID)
+	if err != nil {
+		return nil, err
+	}
+
+	nodeMap := make(map[string]*model.Node, len(nodes))
+	for i := range nodes {
+		nodeMap[nodes[i].NodeID] = &nodes[i]
+	}
+	var cp []string
+	if topo, err := TopoSort(nodeMap, edges); err == nil {
+		cp = RecomputeCriticalPaths(nodeMap, topo, edges)
+	}
+
+	// Compute Utilization & Shadow Cost Summary
+	now := time.Now().Unix()
+	util := &model.UtilizationSummary{
+		ActiveLeases:      len(leases),
+		TotalComputeSec:   g.ComputeSec,
+		TotalInputTokens:  g.InputTokens,
+		TotalOutputTokens: g.OutputTokens,
+		ActualSpentUSD:    g.SpentUSD,
+		ShadowSpentUSD:    g.ShadowSpentUSD,
+		AttemptsByTier:    make(map[string]int),
+		ShadowUSDByTier:   make(map[string]float64),
+	}
+	for _, n := range nodes {
+		util.TotalAttempts += n.Attempt
+		if n.State == model.StateDone {
+			util.CompletedAttempts++
+		}
+		tierKey := string(n.EffectiveMinTier)
+		if tierKey == "" {
+			tierKey = string(model.TierFast)
+		}
+		if n.Attempt > 0 {
+			util.AttemptsByTier[tierKey] += n.Attempt
+		}
+		if n.ShadowSpentUSD > 0 {
+			util.ShadowUSDByTier[tierKey] += n.ShadowSpentUSD
+		}
+	}
+	for _, l := range leases {
+		if l.ClaimedAt > 0 && now > l.ClaimedAt {
+			util.TotalComputeSec += now - l.ClaimedAt
+		}
+	}
+	if evs, err := tx.ListEventsAfter(ctx, graphID, 0); err == nil {
+		for _, ev := range evs {
+			switch ev.EventType {
+			case "ZeroTokenMergeSucceeded":
+				util.ZeroTokenMerges++
+			case "EarlyCutoffHit":
+				util.EarlyCutoffHits++
+			}
+		}
+	}
+	switch {
+	case util.ActualSpentUSD > 0 && util.ShadowSpentUSD > util.ActualSpentUSD+1e-9:
+		util.BillingMode = "hybrid"
+	case util.ActualSpentUSD > 0:
+		util.BillingMode = "api"
+	default:
+		util.BillingMode = "subscription"
+	}
+
+	return &model.GraphSnapshot{
+		Graph:        *g,
+		Nodes:        nodes,
+		Edges:        edges,
+		ActiveLeases: leases,
+		Artifacts:    arts,
+		Outputs:      outputs,
+		Workers:      workers,
+		LastSeq:      lastSeq,
+		CriticalPath: cp,
+		Utilization:  util,
+	}, nil
+}
+
+// captureGraphVersionTx builds the full consistent model.GraphSnapshot inside the active transaction
+// and persists it into graph_versions for the graph's current version.
+func captureGraphVersionTx(ctx context.Context, tx store.Tx, graphID, actorID, summary string) error {
+	snap, err := buildSnapshotTx(ctx, tx, graphID)
+	if err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	rec := model.GraphVersionRecord{
+		GraphVersionSummary: model.GraphVersionSummary{
+			GraphID:   graphID,
+			Version:   snap.Graph.Version,
+			Title:     snap.Graph.Title,
+			ActorID:   actorID,
+			Summary:   summary,
+			NodeCount: len(snap.Nodes),
+			EdgeCount: len(snap.Edges),
+			CreatedAt: now,
+		},
+		Snapshot: *snap,
+	}
+	return tx.SaveGraphVersion(ctx, rec)
+}
+
+// refreshCurrentVersionTx refreshes or backfills the stored snapshot for the graph's current version
+// prior to bumping to vN+1, preserving original metadata (actor, summary, created_at) if already stored
+// while updating the snapshot with all runtime state accumulated during vN.
+func refreshCurrentVersionTx(ctx context.Context, tx store.Tx, graphID, fallbackActor, fallbackSummary string) error {
+	snap, err := buildSnapshotTx(ctx, tx, graphID)
+	if err != nil {
+		return err
+	}
+	actor := fallbackActor
+	summary := fallbackSummary
+	createdAt := snap.Graph.UpdatedAt
+	if createdAt == 0 {
+		createdAt = snap.Graph.CreatedAt
+	}
+	if createdAt == 0 {
+		createdAt = time.Now().Unix()
+	}
+
+	existing, err := tx.GetGraphVersion(ctx, graphID, snap.Graph.Version)
+	if err == nil && existing != nil {
+		if existing.ActorID != "" {
+			actor = existing.ActorID
+		}
+		if existing.Summary != "" {
+			summary = existing.Summary
+		}
+		if existing.CreatedAt != 0 {
+			createdAt = existing.CreatedAt
+		}
+	} else {
+		var nf *model.NotFoundError
+		if !errors.As(err, &nf) {
+			return err
+		}
+	}
+
+	rec := model.GraphVersionRecord{
+		GraphVersionSummary: model.GraphVersionSummary{
+			GraphID:   graphID,
+			Version:   snap.Graph.Version,
+			Title:     snap.Graph.Title,
+			ActorID:   actor,
+			Summary:   summary,
+			NodeCount: len(snap.Nodes),
+			EdgeCount: len(snap.Edges),
+			CreatedAt: createdAt,
+		},
+		Snapshot: *snap,
+	}
+	return tx.SaveGraphVersion(ctx, rec)
+}
+
+// summarizeMutationOps formats a concise human-readable summary derived from mutation operations.
+func summarizeMutationOps(ops []model.MutationOp) string {
+	if len(ops) == 0 {
+		return "Graph mutated"
+	}
+	parts := make([]string, 0, min(len(ops), 3))
+	for i, op := range ops {
+		if i >= 3 {
+			break
+		}
+		switch op.Op {
+		case model.OpAddNode:
+			id := op.NodeID
+			if op.Contract != nil && op.Contract.ID != "" {
+				id = op.Contract.ID
+			}
+			parts = append(parts, fmt.Sprintf("%s: %s", op.Op, id))
+		case model.OpEditContract:
+			id := op.NodeID
+			if id == "" && op.Contract != nil {
+				id = op.Contract.ID
+			}
+			parts = append(parts, fmt.Sprintf("%s: %s", op.Op, id))
+		case model.OpAddEdge, model.OpRemoveEdge:
+			if op.Edge != nil {
+				parts = append(parts, fmt.Sprintf("%s: %s->%s", op.Op, op.Edge.From, op.Edge.To))
+			} else {
+				parts = append(parts, string(op.Op))
+			}
+		case model.OpMergeNodes:
+			parts = append(parts, fmt.Sprintf("%s: %s", op.Op, strings.Join(op.TargetIDs, ",")))
+		case model.OpPauseSubgraph, model.OpResumeSubgraph:
+			target := op.NodeID
+			if op.All || target == "" {
+				target = "all"
+			}
+			parts = append(parts, fmt.Sprintf("%s: %s", op.Op, target))
+		case model.OpEditGraph:
+			if strings.TrimSpace(op.Title) != "" {
+				parts = append(parts, fmt.Sprintf("%s: %s", op.Op, strings.TrimSpace(op.Title)))
+			} else {
+				parts = append(parts, string(op.Op))
+			}
+		default:
+			if op.NodeID != "" {
+				parts = append(parts, fmt.Sprintf("%s: %s", op.Op, op.NodeID))
+			} else {
+				parts = append(parts, string(op.Op))
+			}
+		}
+	}
+	summary := strings.Join(parts, "; ")
+	if len(ops) > 3 {
+		summary += fmt.Sprintf(" (+%d more)", len(ops)-3)
+	}
+	return summary
+}
+
 // GetSnapshot returns the full consistent snapshot of a graph.
 func (e *Engine) GetSnapshot(ctx context.Context, graphID string) (*model.GraphSnapshot, error) {
-	var snap model.GraphSnapshot
+	var snap *model.GraphSnapshot
+	err := e.Store.WithRead(ctx, func(tx store.ReadTx) error {
+		var err error
+		snap, err = buildSnapshotTx(ctx, tx, graphID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+// ListGraphVersions lists persisted graph versions ordered newest-first, with legacy backfill
+// if the current live version has not yet been recorded in graph_versions.
+func (e *Engine) ListGraphVersions(ctx context.Context, graphID string) ([]model.GraphVersionSummary, error) {
+	var out []model.GraphVersionSummary
 	err := e.Store.WithRead(ctx, func(tx store.ReadTx) error {
 		g, err := tx.GetGraph(ctx, graphID)
 		if err != nil {
 			return err
 		}
-		nodes, err := tx.ListNodes(ctx, graphID)
+		versions, err := tx.ListGraphVersions(ctx, graphID)
 		if err != nil {
 			return err
 		}
-		edges, err := tx.ListEdges(ctx, graphID)
+		hasCurrent := false
+		for i := range versions {
+			versions[i].IsCurrent = versions[i].Version == g.Version
+			if versions[i].IsCurrent {
+				hasCurrent = true
+			}
+		}
+		if !hasCurrent {
+			nodes, err := tx.ListNodes(ctx, graphID)
+			if err != nil {
+				return err
+			}
+			edges, err := tx.ListEdges(ctx, graphID)
+			if err != nil {
+				return err
+			}
+			createdAt := g.UpdatedAt
+			if createdAt == 0 {
+				createdAt = g.CreatedAt
+			}
+			versions = append(versions, model.GraphVersionSummary{
+				GraphID:   g.GraphID,
+				Version:   g.Version,
+				Title:     g.Title,
+				ActorID:   "system",
+				Summary:   "Current live state",
+				NodeCount: len(nodes),
+				EdgeCount: len(edges),
+				CreatedAt: createdAt,
+				IsCurrent: true,
+			})
+		}
+		sort.Slice(versions, func(i, j int) bool {
+			return versions[i].Version > versions[j].Version
+		})
+		out = versions
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetVersionSnapshot returns the live snapshot if version matches the graph's current version,
+// or the immutable historical snapshot stored in graph_versions otherwise.
+func (e *Engine) GetVersionSnapshot(ctx context.Context, graphID string, version int64) (*model.GraphSnapshot, error) {
+	if version <= 0 {
+		return nil, model.NewValidationError("version must be a positive integer")
+	}
+	var snap *model.GraphSnapshot
+	err := e.Store.WithRead(ctx, func(tx store.ReadTx) error {
+		g, err := tx.GetGraph(ctx, graphID)
 		if err != nil {
 			return err
 		}
-		leases, err := tx.ListActiveLeases(ctx, graphID)
+		if version == g.Version {
+			s, err := buildSnapshotTx(ctx, tx, graphID)
+			if err != nil {
+				return err
+			}
+			snap = s
+			return nil
+		}
+		rec, err := tx.GetGraphVersion(ctx, graphID, version)
 		if err != nil {
 			return err
 		}
-		arts, err := tx.ListArtifacts(ctx, graphID)
-		if err != nil {
-			return err
-		}
-		outputs, err := tx.ListGraphOutputs(ctx, graphID)
-		if err != nil {
-			return err
-		}
-		workers, err := tx.ListWorkers(ctx)
-		if err != nil {
-			return err
-		}
-		lastSeq, err := tx.GetLatestEventSeq(ctx, graphID)
+		cp := rec.Snapshot
+		snap = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+// RestoreGraphVersion atomically restores a graph to a historical version snapshot as a new vN+1 version.
+func (e *Engine) RestoreGraphVersion(ctx context.Context, graphID string, targetVersion int64, actorID string, expectedVersion int64, onActive model.OnActivePolicy) (*model.MutateResult, error) {
+	if actorID == "" {
+		actorID = "orchestrator"
+	}
+	if onActive == "" {
+		onActive = model.OnActivePreempt
+	}
+	switch onActive {
+	case model.OnActivePreempt, model.OnActiveDrainThenReconcile, model.OnActiveReject:
+	default:
+		return nil, model.NewValidationError("invalid on_active policy %q", onActive)
+	}
+	if targetVersion <= 0 {
+		return nil, model.NewValidationError("target version must be a positive integer")
+	}
+
+	var result model.MutateResult
+	var emitted []model.Event
+
+	err := e.Store.WithTx(ctx, func(tx store.Tx) error {
+		g, err := tx.GetGraph(ctx, graphID)
 		if err != nil {
 			return err
 		}
 
-		nodeMap := make(map[string]*model.Node, len(nodes))
-		for i := range nodes {
-			nodeMap[nodes[i].NodeID] = &nodes[i]
-		}
-		var cp []string
-		if topo, err := TopoSort(nodeMap, edges); err == nil {
-			cp = RecomputeCriticalPaths(nodeMap, topo, edges)
+		// 1. Strict OCC check
+		if g.Version != expectedVersion {
+			missing, _ := tx.ListEventsAfter(ctx, graphID, 0)
+			var delta []model.Event
+			for _, ev := range missing {
+				if ev.GraphVersion > expectedVersion {
+					delta = append(delta, ev)
+				}
+			}
+			return &model.ConflictError{
+				Code:           "OCC_CONFLICT",
+				Message:        fmt.Sprintf("version mismatch: expected %d, current %d", expectedVersion, g.Version),
+				CurrentVersion: g.Version,
+				MissingEvents:  delta,
+			}
 		}
 
-		// Compute Utilization & Shadow Cost Summary
-		now := time.Now().Unix()
-		util := &model.UtilizationSummary{
-			ActiveLeases:      len(leases),
-			TotalComputeSec:   g.ComputeSec,
-			TotalInputTokens:  g.InputTokens,
-			TotalOutputTokens: g.OutputTokens,
-			ActualSpentUSD:    g.SpentUSD,
-			ShadowSpentUSD:    g.ShadowSpentUSD,
-			AttemptsByTier:    make(map[string]int),
-			ShadowUSDByTier:   make(map[string]float64),
+		// 2. Load target version snapshot
+		if targetVersion == g.Version {
+			return model.NewValidationError("graph %q is already at version %d", graphID, targetVersion)
 		}
-		for _, n := range nodes {
-			util.TotalAttempts += n.Attempt
-			if n.State == model.StateDone {
-				util.CompletedAttempts++
-			}
-			tierKey := string(n.EffectiveMinTier)
-			if tierKey == "" {
-				tierKey = string(model.TierFast)
-			}
-			if n.Attempt > 0 {
-				util.AttemptsByTier[tierKey] += n.Attempt
-			}
-			if n.ShadowSpentUSD > 0 {
-				util.ShadowUSDByTier[tierKey] += n.ShadowSpentUSD
+		targetRec, err := tx.GetGraphVersion(ctx, graphID, targetVersion)
+		if err != nil {
+			return err
+		}
+		targetSnap := targetRec.Snapshot
+
+		// 3. Refresh/capture current vN snapshot before restoring so current runtime state is never lost
+		if err := refreshCurrentVersionTx(ctx, tx, graphID, actorID, "Pre-restore snapshot"); err != nil {
+			return err
+		}
+
+		// 4. Reconcile any active leases on currently active nodes using onActive
+		curNodeList, err := tx.ListNodes(ctx, graphID)
+		if err != nil {
+			return err
+		}
+		curEdgeList, err := tx.ListEdges(ctx, graphID)
+		if err != nil {
+			return err
+		}
+		activeLeases, err := tx.ListActiveLeases(ctx, graphID)
+		if err != nil {
+			return err
+		}
+
+		curNodes := make(map[string]*model.Node, len(curNodeList))
+		minFencingToken := make(map[string]int64, len(curNodeList))
+		for i := range curNodeList {
+			cp := curNodeList[i]
+			curNodes[cp.NodeID] = &cp
+			minFencingToken[cp.NodeID] = cp.FencingToken
+		}
+		leasesByNode := make(map[string][]*model.Lease)
+		for i := range activeLeases {
+			l := activeLeases[i]
+			leasesByNode[l.NodeID] = append(leasesByNode[l.NodeID], &l)
+			if l.FencingToken > minFencingToken[l.NodeID] {
+				minFencingToken[l.NodeID] = l.FencingToken
 			}
 		}
-		for _, l := range leases {
-			if l.ClaimedAt > 0 && now > l.ClaimedAt {
-				util.TotalComputeSec += now - l.ClaimedAt
+
+		targetNodeIDs := make(map[string]bool, len(targetSnap.Nodes))
+		for _, tn := range targetSnap.Nodes {
+			targetNodeIDs[tn.NodeID] = true
+		}
+
+		activeNodeSet := make(map[string]bool)
+		for id, cn := range curNodes {
+			if cn.State.IsActive() {
+				activeNodeSet[id] = true
 			}
 		}
-		if evs, err := tx.ListEventsAfter(ctx, graphID, 0); err == nil {
-			for _, ev := range evs {
-				switch ev.EventType {
-				case "ZeroTokenMergeSucceeded":
-					util.ZeroTokenMerges++
-				case "EarlyCutoffHit":
-					util.EarlyCutoffHits++
+		for id := range leasesByNode {
+			activeNodeSet[id] = true
+		}
+
+		modifiedLeases := make(map[string]*model.Lease)
+		preemptedSet := make(map[string]bool)
+		drainingNodes := make(map[string]*model.Node)
+		pendingEvents := make([]struct {
+			eventType string
+			payload   any
+		}, 0)
+
+		revokeNodeLeases := func(nodeID string) {
+			nextToken := minFencingToken[nodeID] + 1
+			minFencingToken[nodeID] = nextToken
+			preemptedSet[nodeID] = true
+			for _, l := range leasesByNode[nodeID] {
+				if l.Status == model.LeaseStatusActive {
+					l.Status = model.LeaseStatusRevoked
+					modifiedLeases[l.LeaseID] = l
+					pendingEvents = append(pendingEvents, struct {
+						eventType string
+						payload   any
+					}{
+						eventType: "LeaseRevoked",
+						payload: map[string]any{
+							"lease_id":      l.LeaseID,
+							"node_id":       nodeID,
+							"worker_id":     l.WorkerID,
+							"fencing_token": l.FencingToken,
+							"new_token":     nextToken,
+						},
+					})
 				}
 			}
 		}
-		switch {
-		case util.ActualSpentUSD > 0 && util.ShadowSpentUSD > util.ActualSpentUSD+1e-9:
-			util.BillingMode = "hybrid"
-		case util.ActualSpentUSD > 0:
-			util.BillingMode = "api"
-		default:
-			util.BillingMode = "subscription"
+
+		for _, nodeID := range sortedKeys(activeNodeSet) {
+			cn := curNodes[nodeID]
+			switch onActive {
+			case model.OnActiveReject:
+				stateStr := "ACTIVE"
+				if cn != nil {
+					stateStr = string(cn.State)
+				}
+				return &model.ConflictError{
+					Code:           "NODE_ACTIVE",
+					Message:        fmt.Sprintf("node %q is currently %s", nodeID, stateStr),
+					CurrentVersion: g.Version,
+				}
+			case model.OnActiveDrainThenReconcile:
+				if targetNodeIDs[nodeID] && cn != nil && cn.State.IsActive() && len(leasesByNode[nodeID]) > 0 {
+					drainingNodes[nodeID] = cn
+				} else if len(leasesByNode[nodeID]) > 0 {
+					// Never leave a dangling active lease on a removed or non-active node
+					revokeNodeLeases(nodeID)
+				}
+			case model.OnActivePreempt:
+				revokeNodeLeases(nodeID)
+			}
 		}
 
-		snap = model.GraphSnapshot{
-			Graph:        *g,
-			Nodes:        nodes,
-			Edges:        edges,
-			ActiveLeases: leases,
-			Artifacts:    arts,
-			Outputs:      outputs,
-			Workers:      workers,
-			LastSeq:      lastSeq,
-			CriticalPath: cp,
-			Utilization:  util,
+		// 5. Build restored nodes & edges from target snapshot, preserving monotonic fencing tokens
+		// and ensuring restored nodes never retain stale active leases/states.
+		now := time.Now().Unix()
+		restoredNodes := make(map[string]*model.Node, len(targetSnap.Nodes))
+		for _, sn := range targetSnap.Nodes {
+			n := sn
+			n.GraphID = graphID
+			n.Contract.Normalize()
+			if n.SpecHash == "" {
+				n.SpecHash = model.SpecHash(n.Contract)
+			}
+			if n.EffectiveMinTier == "" {
+				n.EffectiveMinTier = n.Contract.Execution.MinTier
+			}
+			n.Draining = false
+
+			if minTok, ok := minFencingToken[n.NodeID]; ok && n.FencingToken < minTok {
+				n.FencingToken = minTok
+			}
+
+			if dn, isDraining := drainingNodes[n.NodeID]; isDraining {
+				n.State = dn.State
+				n.Draining = true
+				if dn.FencingToken > n.FencingToken {
+					n.FencingToken = dn.FencingToken
+				}
+				if dn.Attempt > n.Attempt {
+					n.Attempt = dn.Attempt
+				}
+			} else if n.State.IsActive() {
+				// Restored node was LEASED/RUNNING/VERIFYING in target snapshot with no live lease:
+				// safely transition to READY (then parent check below will turn to BLOCKED if upstreams aren't DONE).
+				n.State = model.StateReady
+				n.ReadySince = now
+			}
+
+			restoredNodes[n.NodeID] = &n
+		}
+
+		restoredEdges := make([]model.Edge, 0, len(targetSnap.Edges))
+		restoredEdgeSet := make(map[model.Edge]bool, len(targetSnap.Edges))
+		for _, ed := range targetSnap.Edges {
+			ed.GraphID = graphID
+			if !restoredEdgeSet[ed] {
+				restoredEdgeSet[ed] = true
+				restoredEdges = append(restoredEdges, ed)
+			}
+		}
+
+		if err := ValidateEdges(restoredNodes, restoredEdges); err != nil {
+			return err
+		}
+		topo, err := TopoSort(restoredNodes, restoredEdges)
+		if err != nil {
+			return err
+		}
+
+		parentsOf := make(map[string][]string)
+		for _, ed := range restoredEdges {
+			parentsOf[ed.ToNode] = append(parentsOf[ed.ToNode], ed.FromNode)
+		}
+		for _, id := range topo {
+			n := restoredNodes[id]
+			if n.State == model.StateCancelled || n.State.IsActive() || n.State == model.StateAwaitingHuman || n.State == model.StateDone {
+				continue
+			}
+			allDone := true
+			for _, pID := range parentsOf[id] {
+				pn := restoredNodes[pID]
+				if pn == nil || pn.State != model.StateDone {
+					allDone = false
+					break
+				}
+			}
+			switch n.State {
+			case model.StateDraft, model.StateBlocked:
+				if allDone {
+					n.State = model.StateReady
+					if n.ReadySince == 0 {
+						n.ReadySince = now
+					}
+				} else {
+					n.State = model.StateBlocked
+				}
+			case model.StateReady:
+				if !allDone {
+					n.State = model.StateBlocked
+				} else if n.ReadySince == 0 {
+					n.ReadySince = now
+				}
+			}
+		}
+
+		RecomputeCriticalPaths(restoredNodes, topo, restoredEdges)
+
+		// Update editable graph metadata from target snapshot while preserving cumulative spend/utilization counters
+		g.Title = targetSnap.Graph.Title
+		if targetSnap.Graph.BudgetUSD != nil {
+			b := *targetSnap.Graph.BudgetUSD
+			g.BudgetUSD = &b
+		} else {
+			g.BudgetUSD = nil
+		}
+		g.Paused = targetSnap.Graph.Paused
+		g.Version++
+		g.UpdatedAt = now
+		if err := tx.UpdateGraph(ctx, *g); err != nil {
+			return err
+		}
+
+		// Persist revoked leases
+		for _, l := range modifiedLeases {
+			if err := tx.UpdateLease(ctx, *l); err != nil {
+				return err
+			}
+		}
+
+		// Delete nodes not present in restored snapshot
+		for id := range curNodes {
+			if _, keep := restoredNodes[id]; !keep {
+				if err := tx.DeleteNodeEdges(ctx, graphID, id); err != nil {
+					return err
+				}
+				if err := tx.DeleteNode(ctx, graphID, id); err != nil {
+					return err
+				}
+			}
+		}
+
+		// Sync edges cleanly
+		for _, oldEd := range curEdgeList {
+			if !restoredEdgeSet[oldEd] {
+				if err := tx.DeleteEdge(ctx, oldEd); err != nil {
+					return err
+				}
+			}
+		}
+		for _, ed := range restoredEdges {
+			if err := tx.UpsertEdge(ctx, ed); err != nil {
+				return err
+			}
+		}
+
+		// Upsert restored nodes
+		for _, id := range topo {
+			if err := tx.UpsertNode(ctx, *restoredNodes[id]); err != nil {
+				return err
+			}
+		}
+
+		// Emit queued LeaseRevoked events
+		for _, pe := range pendingEvents {
+			ev, err := appendEvent(ctx, tx, graphID, g.Version, pe.eventType, actorID, pe.payload)
+			if err != nil {
+				return err
+			}
+			emitted = append(emitted, ev)
+		}
+
+		// 6. Append GraphVersionRestored event
+		evRestored, err := appendEvent(ctx, tx, graphID, g.Version, "GraphVersionRestored", actorID, map[string]any{
+			"restored_from_version": targetVersion,
+			"new_version":           g.Version,
+		})
+		if err != nil {
+			return err
+		}
+		emitted = append(emitted, evRestored)
+
+		// Emit NodeReady for any restored nodes newly ready
+		for _, id := range topo {
+			n := restoredNodes[id]
+			prev, existed := curNodes[id]
+			if n.State == model.StateReady && (!existed || prev.State != model.StateReady) {
+				ev, err := appendEvent(ctx, tx, graphID, g.Version, "NodeReady", actorID, map[string]any{
+					"node_id": id,
+					"kind":    n.Kind,
+					"tier":    n.EffectiveMinTier,
+				})
+				if err != nil {
+					return err
+				}
+				emitted = append(emitted, ev)
+			}
+		}
+
+		// 7. Capture the newly created g.Version snapshot
+		if err := captureGraphVersionTx(ctx, tx, graphID, actorID, fmt.Sprintf("Restored from v%d", targetVersion)); err != nil {
+			return err
+		}
+
+		result = model.MutateResult{
+			GraphID:        graphID,
+			NewVersion:     g.Version,
+			EventsEmitted:  len(emitted),
+			PreemptedNodes: sortedKeys(preemptedSet),
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &snap, nil
+
+	e.EmitEvents(emitted)
+	_ = e.ReconcileGraph(ctx, graphID)
+	return &result, nil
 }
 
 // ApplyPlan creates or populates a graph from a declarative PlanSpec.
@@ -383,6 +986,9 @@ func (e *Engine) ApplyPlan(ctx context.Context, graphID, repoRoot, actorID strin
 		} else if gErr != nil {
 			return gErr
 		} else {
+			if err := refreshCurrentVersionTx(ctx, tx, graphID, actorID, "Pre-plan snapshot"); err != nil {
+				return err
+			}
 			g.Version++
 			if plan.Title != "" {
 				g.Title = plan.Title
@@ -434,6 +1040,10 @@ func (e *Engine) ApplyPlan(ctx context.Context, graphID, repoRoot, actorID strin
 				}
 				emitted = append(emitted, evR)
 			}
+		}
+
+		if err := captureGraphVersionTx(ctx, tx, graphID, actorID, "Plan applied"); err != nil {
+			return err
 		}
 
 		result = model.MutateResult{
@@ -489,6 +1099,11 @@ func (e *Engine) Mutate(ctx context.Context, graphID, actorID string, req model.
 				CurrentVersion: g.Version,
 				MissingEvents:  delta,
 			}
+		}
+
+		// Capture/refresh vN snapshot before applying mutation operations so runtime progress during vN is preserved
+		if err := refreshCurrentVersionTx(ctx, tx, graphID, actorID, "Pre-mutation snapshot"); err != nil {
+			return err
 		}
 
 		nodeList, err := tx.ListNodes(ctx, graphID)
@@ -1478,6 +2093,10 @@ func (e *Engine) Mutate(ctx context.Context, graphID, actorID string, req model.
 				}
 				emitted = append(emitted, ev)
 			}
+		}
+
+		if err := captureGraphVersionTx(ctx, tx, graphID, actorID, summarizeMutationOps(req.Operations)); err != nil {
+			return err
 		}
 
 		result = model.MutateResult{
