@@ -23,6 +23,12 @@
 - [x] **MCP for `dag`**
   - Expand the existing stdio MCP bridge (`dag mcp`) to full orchestrator/worker parity (`dag_plan_apply`, `dag_split`, `dag_invalidate`, `dag_pause`/`dag_resume`, `dag_approve`/`dag_reject`, `dag_git_apply`, `dag_outputs`, `dag_versions`, `dag_config`), expose read-only MCP resources (`dag://graphs/{id}`, nodes, artifacts), support Streamable HTTP/SSE transport in `dag serve`, and auto-configure MCP server entries during `dag init` for `agy` / Claude / IDE clients.
 
+- [ ] **First-class worktree environment hooks (`workspace.setup` / shared symlinks)**
+  - Add declarative `code_workspace.symlinks` (e.g. `ui/node_modules`, `.venv`, `.env`) and `code_workspace.setup_cmd` support in `internal/gitws` so ephemeral Git worktrees automatically link/bootstrap untracked dependencies and clean them up before `diff_scope` & commit—eliminating fragile shell symlink hacks inside node gate commands.
+
+- [ ] **Real-LLM end-to-end benchmark & honest README positioning**
+  - Replace the simulated `--mode mock` / analytical baseline "92.4% cost reduction" claim in `README.md` with a real executed multi-module benchmark comparing a single frontier agent vs. a `dag` swarm on real LLMs—measuring pass rate, merge-conflict rate, human intervention count, wall-clock time, and actual token/API cost (including orchestrator & cold-start overhead).
+
 - [ ] **Adversarial critique of subscription-based usage tracking**
   - Stress-test and audit the current subscription utilization & shadow-cost model (`ComputeSec`, `ShadowSpentUSD`, `BillingMode`, per-tier flat shadow rates) against real-world failure modes: flat-rate inaccuracy across tiny vs. huge context windows, uncounted/failed/reaped attempts, token-budget vs. wall-clock drift, hybrid billing edge cases, and whether shadow USD misleads operators compared to native subscription quota/rate-limit signals.
 
@@ -69,8 +75,8 @@
 - [ ] **Live WebSocket Sync for Direct-SQLite CLI Mutations**
   - When a local CLI worker falls back to direct SQLite WAL writes while `dag serve` is running, add a lightweight SQLite event-sequence watcher (or file mtime poll every ~500ms) inside `dag serve` so WebSocket UI clients receive live updates automatically even without HTTP requests.
 
-- [ ] **Headless CLI Usage Wrapper (`dag run-worker`)**
-  - Provide an optional built-in runner helper that wraps `agy` / `claude -p --output-format json` / `codex`, automatically heartbeats on `TTL/3`, captures full agent output/logs, parses real token/USD usage when available, and submits cleanly.
+- [ ] **Turnkey DAG Execution & Headless CLI Runner (`dag run` / `dag run-worker`)**
+  - Provide a built-in runner (`dag run <graph.yaml>` to apply and execute a DAG with a local worker pool until completion, plus `dag run-worker` for individual workers) wrapping `agy` / `claude -p --output-format json` / `codex`: automatically heartbeats in Go on `TTL/3` (zero LLM heartbeating), streams live stdout/stderr to `POST /v1/graphs/{id}/nodes/{nodeId}/logs`, captures full agent output/transcripts, parses real token/USD usage when available, and submits cleanly.
 
 ---
 
